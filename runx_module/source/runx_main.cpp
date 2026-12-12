@@ -226,24 +226,23 @@ Result CreateServerThreads() {
     R_SUCCEED();
 }
 
-void ProcessForServerOnAllThreads() {
-    /* Запускаем дополнительные потоки. К этому моменту правила прочитаны: запросы не обрабатываются по неполным правилам. */
+/* Запускает потоки обслуживания. Они работают ещё без серверов и начинают обслуживать перехват,
+   как только он зарегистрирован. Так модуль отвечает диспетчеру служб, пока основной поток
+   регистрирует перехват, и взаимная блокировка с диспетчером невозможна. */
+void StartServerThreads() {
     if constexpr (NumExtraThreads > 0) {
         for (size_t i = 0; i < NumExtraThreads; i++) {
             os::StartThread(g_extra_threads + i);
         }
     }
+}
 
-    /* Сообщаем сторожу, что основной поток входит в цикл обслуживания. */
-    runx::NotifyServiceLoopEntered();
+/* Останавливает обслуживание и ждёт потоки. Вызывается при выходе из Main после запуска потоков:
+   дальше основной поток разбирает sm и кучу файловой системы, а потоки ими пользуются. */
+void StopServerThreads() {
+    g_server_manager_for_user.RequestStopProcessing();
+    g_server_manager_for_system.RequestStopProcessing();
 
-    /* Обслуживаем запросы в этом потоке. */
-    if (runx::HasSystemMitmService())
-        LoopServerThreadForSystem(nullptr);
-    else
-        LoopServerThreadForUser(nullptr);
-
-    /* Дожидаемся завершения дополнительных потоков. */
     if constexpr (NumExtraThreads > 0) {
         for (size_t i = 0; i < NumExtraThreads; i++) {
             os::WaitThread(g_extra_threads + i);
@@ -393,9 +392,15 @@ void Main() {
 
     runx::LogLine("Модуль RunX %d.%d.%d запущен: перехват ssl и ssl:s включён для процессов из списка", RUNX_MODULE_VERSION_MAJOR, RUNX_MODULE_VERSION_MINOR, RUNX_MODULE_VERSION_MICRO);
 
-    /* Список процессов читается до регистрации перехвата: решение «перехватывать ли клиента» принимается,
-       как только перехват зарегистрирован. */
+    /* Список процессов и правила читаются до запуска обслуживания и до регистрации перехвата:
+       запросы не обрабатываются по неполным правилам. */
     runx::g_process_filter.Load();
+
+    /* Настоящая служба должна быть зарегистрирована в sm, иначе перехват не поставится. */
+    if (!WaitForMitmServices()) {
+        FinishWithoutMitm();
+        return;
+    }
 
     /* Потоки обслуживания создаются до регистрации перехвата: если их создать не удалось, модуль завершается,
        пока клиенты от него не зависят. */
@@ -407,11 +412,13 @@ void Main() {
         return;
     }
 
-    /* Настоящая служба должна быть зарегистрирована в sm, иначе перехват не поставится. */
-    if (!WaitForMitmServices()) {
-        FinishWithoutMitm();
-        return;
-    }
+    runx::g_host_rules.Load();
+
+    /* Обслуживание запускается до регистрации. Работающие потоки отвечают диспетчеру служб, пока основной поток
+       ставит перехват. Если обслуживание запустить после регистрации, диспетчер может ждать ответа модуля
+       в тот момент, когда модуль сам ждёт диспетчера, и обе стороны зависнут. */
+    StartServerThreads();
+    ON_SCOPE_EXIT { StopServerThreads(); };
 
     /* Регистрируем перехват. При неудаче модуль записывает причину и завершается без аварийного отчёта:
        чаще всего перехват уже занят другим модулем. */
@@ -446,13 +453,17 @@ void Main() {
                       static_cast<unsigned>(system_result.GetModule()), static_cast<unsigned>(system_result.GetDescription()));
     }
 
-    /* Правила читаются один раз при старте, после регистрации перехвата. Пока они не прочитаны, потоки обслуживания
-       не запущены: запросы не обрабатываются по неполным правилам. */
-    runx::g_host_rules.Load();
+    runx::LogLine("Перехват ssl зарегистрирован%s", runx::HasSystemMitmService() ? ", перехват ssl:s обрабатывается отдельно" : "");
+
+    /* Сообщаем сторожу, что основной поток входит в цикл обслуживания. */
+    runx::NotifyServiceLoopEntered();
 
     /* Бесконечно обслуживаем запросы. */
     runx::LogLine("Модуль готов принимать запросы");
-    ProcessForServerOnAllThreads();
+    if (runx::HasSystemMitmService())
+        LoopServerThreadForSystem(nullptr);
+    else
+        LoopServerThreadForUser(nullptr);
 }
 
 } // namespace ams
