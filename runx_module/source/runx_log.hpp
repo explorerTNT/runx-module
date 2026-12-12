@@ -2,12 +2,12 @@
  * Copyright (c) 2026 RunX Network contributors
  *
  * This program is free software; you can redistribute it and/or modify it
- * under the terms and conditions of the GNU General Public License,
+ * under the terms of the GNU General Public License,
  * version 2, as published by the Free Software Foundation.
  *
- * This program is distributed in the hope that it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * This program is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+ * PARTICULAR PURPOSE.  See the GNU General Public License for
  * more details.
  *
  * You should have received a copy of the GNU General Public License
@@ -18,15 +18,31 @@
 
 namespace ams::runx {
 
-    /* Открывает файл лога на карте памяти и направляет в него сообщения AMS_LOG.
-       Если запись в файл не удалась, файловый лог отключается до конца работы модуля,
-       и об этом печатается одна строка через AMS_LOG. */
+    /* Готовит журнал: открывает файл лога на карте памяти, читает адрес для вывода по UDP и запускает поток журнала.
+       Буфер лога работает с момента запуска модуля, поэтому строки, написанные до этого вызова, не теряются.
+       Если файл открыть не удалось, файловый лог выключен до конца работы модуля. */
     void InitializeLog();
+
+    /* Останавливает поток журнала: он сбрасывает остаток буфера на карту памяти, после чего файл закрывается.
+       Вызывается при выходе из Main. */
     void FinalizeLog();
 
-    /* Дописывает в лог строку с временем с момента запуска консоли. Можно вызывать из нескольких потоков.
-       Когда файловый лог отключён, строка никуда не записывается, кроме системного канала отладки. */
+    /* Просит поток журнала сбросить остаток буфера на карту памяти и завершиться, ждёт не дольше timeout.
+       Предназначен предохранителю: после вызова процесс завершается, и ожидание обязано быть ограниченным.
+       Возвращает true, только если поток журнала уже закончил работу. */
+    bool StopLogThread(TimeSpan timeout);
+
+    /* Кладёт в лог строку с временем с момента запуска консоли. Можно вызывать из нескольких потоков.
+       Строка только форматируется и копируется в кольцевой буфер в памяти: карта памяти и сеть не ждут.
+       Из буфера строку вынимает поток журнала. Если буфер полон, строка теряется, а в лог позже пишется
+       число потерянных строк. Когда журнал остановлен или поток журнала не создался, строка уходит
+       только в системный канал отладки. */
     void LogLine(const char *format, ...) __attribute__((format(printf, 1, 2)));
+
+    /* Пишет решение «перехватывать ли клиента» службы с именем service_name. Строка пишется, только если решение
+       положительное либо клиент является игрой: отказы системным процессам в лог не попадают, чтобы не заполнять
+       его при загрузке консоли. */
+    void LogMitmDecision(const char *service_name, u64 program_id, bool should_mitm);
 
     /* Дописывает строку вида "Процесс <идентификатор>, имя <имя>: <пояснение>". */
     void LogConnectionLine(u64 program_id, const char *host, const char *format, ...) __attribute__((format(printf, 3, 4)));

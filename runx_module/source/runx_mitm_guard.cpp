@@ -57,7 +57,7 @@ Result TryClearFutureMitm(sm::ServiceName name, bool *out_pending) {
 
 /* Предохранитель. */
 
-/* Столько сторож ждёт блокировку регистрации и столько же записи строки в лог. */
+/* Столько сторож ждёт блокировку регистрации и столько же сброса остатка лога на карту памяти. */
 constexpr TimeSpan WatchdogWait = TimeSpan::FromSeconds(2);
 
 constexpr size_t WatchdogStackSize = 0x8000;
@@ -77,53 +77,31 @@ constinit os::SdkMutex g_registration_mutex;
 alignas(os::ThreadStackAlignment) constinit u8 g_watchdog_stack[WatchdogStackSize];
 constinit os::ThreadType g_watchdog_thread;
 
-/* Строка сторожа пишется в лог из отдельного потока. */
-alignas(os::ThreadStackAlignment) constinit u8 g_watchdog_log_stack[WatchdogStackSize];
-constinit os::ThreadType g_watchdog_log_thread;
-os::Event g_watchdog_log_done(os::EventClearMode_AutoClear);
-
-/* Итог снятия перехвата. Заполняет сторож, читает поток записи в лог. */
+/* Итог снятия перехвата: заполняется снятием и читается строкой сторожа в лог. */
 struct ReleaseReport {
     Result uninstall[2];
     Result clear[2];
 };
 
-ReleaseReport g_release_report{};
-
 /* Снимает перехват обеих служб и их предварительные объявления. Зависит только от sm: файловая система к этому моменту может быть неисправна. */
-void ReleaseMitms() {
+void ReleaseMitms(ReleaseReport &report) {
     const sm::ServiceName names[] = {MitmSslServiceName, MitmSslSystemServiceName};
     const size_t count = HasSystemMitmService() ? 2 : 1;
 
     for (size_t i = 0; i < 2; i++) {
-        g_release_report.uninstall[i] = ResultSuccess();
-        g_release_report.clear[i]     = ResultSuccess();
+        report.uninstall[i] = ResultSuccess();
+        report.clear[i]     = ResultSuccess();
     }
 
     /* Сначала снимается перехват и только потом объявления. Клиент, разбуженный снятием объявления, не должен попасть в перехват, который уже никто не обслуживает. */
     for (size_t i = 0; i < count; i++) {
         /* Если перехват не был зарегистрирован, sm отвечает ResultNotRegistered. Это не мешает: код попадает в лог как есть. */
-        g_release_report.uninstall[i] = sm::mitm::UninstallMitm(names[i]);
+        report.uninstall[i] = sm::mitm::UninstallMitm(names[i]);
     }
     for (size_t i = 0; i < count; i++) {
         bool pending = false;
-        g_release_report.clear[i] = TryClearFutureMitm(names[i], std::addressof(pending));
+        report.clear[i] = TryClearFutureMitm(names[i], std::addressof(pending));
     }
-}
-
-void WatchdogLogThreadMain(void *) {
-    const ReleaseReport &report = g_release_report;
-    const auto module = [](Result result) { return static_cast<unsigned>(result.GetModule()); };
-    const auto description = [](Result result) { return static_cast<unsigned>(result.GetDescription()); };
-
-    runx::LogLine("Предохранитель: модуль не вошёл в цикл обслуживания за %d секунд. Перехват снят, ssl: %u-%u, ssl:s: %u-%u. Предварительные объявления сняты, ssl: %u-%u, ssl:s: %u-%u. Модуль завершается, новые подключения идут к настоящей службе",
-                  static_cast<int>(WatchdogTimeout.GetSeconds()),
-                  module(report.uninstall[0]), description(report.uninstall[0]),
-                  module(report.uninstall[1]), description(report.uninstall[1]),
-                  module(report.clear[0]), description(report.clear[0]),
-                  module(report.clear[1]), description(report.clear[1]));
-
-    g_watchdog_log_done.Signal();
 }
 
 void WatchdogThreadMain(void *) {
@@ -158,7 +136,8 @@ void WatchdogThreadMain(void *) {
     g_watchdog_fired.store(true);
 
     /* Сначала снимается перехват: только это возвращает систему в исходное состояние. Запись в лог идёт позже. */
-    ReleaseMitms();
+    ReleaseReport report{};
+    ReleaseMitms(report);
 
     if (!locked) {
         /* Основной поток застрял внутри регистрации и может завершить её в любой момент. Процесс завершается сразу,
@@ -168,13 +147,18 @@ void WatchdogThreadMain(void *) {
 
     g_registration_mutex.Unlock();
 
-    /* Строка в лог пишется в отдельном потоке, и сторож ждёт её недолго: файловая система может зависнуть,
-       а процесс должен завершиться в любом случае. */
-    const s32 priority = os::GetThreadCurrentPriority(os::GetCurrentThread());
-    if (R_SUCCEEDED(os::CreateThread(std::addressof(g_watchdog_log_thread), WatchdogLogThreadMain, nullptr, g_watchdog_log_stack, sizeof(g_watchdog_log_stack), priority))) {
-        os::StartThread(std::addressof(g_watchdog_log_thread));
-        g_watchdog_log_done.TimedWait(WatchdogWait);
-    }
+    /* Строка только кладётся в буфер лога и ничего не ждёт. Остаток буфера сбрасывает на карту памяти поток
+       журнала, и сторож ждёт его недолго: файловая система может зависнуть, а процесс должен завершиться
+       в любом случае. */
+    const auto module      = [](Result result) { return static_cast<unsigned>(result.GetModule()); };
+    const auto description = [](Result result) { return static_cast<unsigned>(result.GetDescription()); };
+    LogLine("Предохранитель: модуль не вошёл в цикл обслуживания за %d секунд. Перехват снят, ssl: %u-%u, ssl:s: %u-%u. Предварительные объявления сняты, ssl: %u-%u, ssl:s: %u-%u. Модуль завершается, новые подключения идут к настоящей службе",
+            static_cast<int>(WatchdogTimeout.GetSeconds()),
+            module(report.uninstall[0]), description(report.uninstall[0]),
+            module(report.uninstall[1]), description(report.uninstall[1]),
+            module(report.clear[0]), description(report.clear[0]),
+            module(report.clear[1]), description(report.clear[1]));
+    StopLogThread(WatchdogWait);
 
     /* Процесс завершается сразу, без деструкторов: иначе они попытались бы снять перехват повторно. */
     svc::ExitProcess();

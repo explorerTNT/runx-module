@@ -150,11 +150,18 @@ ServerManager g_server_manager_for_user;
 ServerManager g_server_manager_for_system;
 
 Result ServerManager::OnNeedsToAccept(int port_index, Server *server) {
-    /* Подтверждаем mitm-сессию. */
+    const bool is_system = port_index == PortIndex_SslSystemMitm;
+    const char *service_name = is_system ? "ssl:s" : "ssl";
+
+    /* Строка пишется до обращения к sm: по ней видно, что подключение дошло до модуля. */
+    runx::LogLine("Подключение к службе %s принимается", service_name);
+
+    /* Подтверждаем mitm-сессию. При ошибке вызов завершает процесс, поэтому после него пишется только успех. */
     std::shared_ptr<::Service> forward_service;
-    sm::MitmProcessInfo client_info;
+    sm::MitmProcessInfo client_info{};
     server->AcknowledgeMitmSession(std::addressof(forward_service),
                                    std::addressof(client_info));
+    runx::LogLine("Сеанс перехвата службы %s подтверждён", service_name);
 
     switch (port_index) {
     case PortIndex_SslMitm:

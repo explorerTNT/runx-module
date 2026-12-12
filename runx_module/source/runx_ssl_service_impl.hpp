@@ -17,6 +17,7 @@
  */
 #pragma once
 #include <stratosphere.hpp>
+#include "runx_log.hpp"
 #include "runx_process_filter.hpp"
 #include "runx_ssl_types.hpp"
 #include "runx_ssl_context_impl.hpp"
@@ -37,7 +38,9 @@ namespace ams::ssl::sf::impl {
             /* Перехватываются только процессы из списка в processes.txt; без файла списка перехватываются только игры.
                Остальные процессы работают с настоящей службой напрямую. */
             static bool ShouldMitm(const ams::sm::MitmProcessInfo &client_info) {
-                return ams::runx::g_process_filter.ShouldMitm(client_info.program_id);
+                const bool should_mitm = ams::runx::g_process_filter.ShouldMitm(client_info.program_id);
+                ams::runx::LogMitmDecision("ssl", client_info.program_id.value, should_mitm);
+                return should_mitm;
             }
 
             Result CreateContext(const ams::ssl::sf::SslVersion &version, const ams::sf::ClientProcessId &client_pid, ams::sf::Out<ams::sf::SharedPointer<ams::ssl::sf::ISslContext>> out);
