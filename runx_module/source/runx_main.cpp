@@ -356,6 +356,23 @@ bool WaitForMitmServices() {
     }
 }
 
+/* Флаги пропуска перехвата: с ними соответствующая служба не перехватывается, модуль работает с остальными. */
+constexpr const char *SkipFlagPathFormat = "%s:/atmosphere/config/runx-module/%s";
+
+bool HasConfigFlag(const char *file_name) {
+    char path[0x80];
+    util::SNPrintf(path, sizeof(path), SkipFlagPathFormat, ams::fs::impl::SdCardFileSystemMountName, file_name);
+
+    fs::FileHandle handle;
+    const Result result = fs::OpenFile(std::addressof(handle), path, fs::OpenMode_Read);
+    if (R_FAILED(result)) {
+        return false;
+    }
+
+    fs::CloseFile(handle);
+    return true;
+}
+
 void Main() {
     /* Задаём имя потока. */
     os::SetThreadNamePointer(os::GetCurrentThread(),
@@ -432,8 +449,13 @@ void Main() {
         }
         ON_SCOPE_EXIT { runx::UnlockMitmRegistration(); };
 
-        user_result = g_server_manager_for_user.RegisterMitmServer<SslServiceImpl>(
-            PortIndex_SslMitm, MitmSslServiceName);
+        const bool skip_user_mitm = HasConfigFlag("skip-ssl.flag");
+        if (skip_user_mitm) {
+            runx::LogLine("Флаг skip-ssl.flag: перехват ssl не регистрируется");
+        } else {
+            user_result = g_server_manager_for_user.RegisterMitmServer<SslServiceImpl>(
+                PortIndex_SslMitm, MitmSslServiceName);
+        }
         if (R_SUCCEEDED(user_result) && runx::HasSystemMitmService()) {
             system_result = g_server_manager_for_system.RegisterMitmServer<SslServiceImpl>(
                 PortIndex_SslSystemMitm, MitmSslSystemServiceName);
