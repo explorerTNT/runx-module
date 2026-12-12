@@ -1,11 +1,13 @@
 /*
+ * Copyright (c) 2026 RunX Network contributors
+ *
  * Copyright (c) Mary Guillemard <mary@mary.zone>
  *
  * This program is free software; you can redistribute it and/or modify it
  * under the terms and conditions of the GNU General Public License,
  * version 2, as published by the Free Software Foundation.
  *
- * This program is distributed in the hope it will be useful, but WITHOUT
+ * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
  * more details.
@@ -15,13 +17,10 @@
  */
 #pragma once
 #include <stratosphere.hpp>
-#include "networkmitm_ssl_types.hpp"
-#include "networkmitm_utils.hpp"
-#include "impl/pcap/pcap_file_writer.hpp"
-#include "impl/pcap/pcap_utils.hpp"
-
-using namespace ams::ssl::mitm::pcap;
-
+#include "runx_host_rules.hpp"
+#include "runx_log.hpp"
+#include "runx_results.hpp"
+#include "runx_ssl_types.hpp"
 
 #define AMS_INTERFACE_ISSLCONNECTION_INFO(C, H) \
     AMS_SF_METHOD_INFO(C, H, 0, Result, SetSocketDescriptor, (u32 input_socket_fd, ams::sf::Out<u32> output_socket_fd), (input_socket_fd, output_socket_fd)) \
@@ -67,39 +66,18 @@ AMS_SF_DEFINE_INTERFACE(ams::ssl::sf, ISslConnection, AMS_INTERFACE_ISSLCONNECTI
 
 
 namespace ams::ssl::sf::impl {
+
     class SslConnectionImpl {
         protected:
             std::unique_ptr<::Service> m_forward_service;
             sm::MitmProcessInfo m_client_info;
-            PcapFileWriter *m_writer;
-            ams::ssl::sf::VerifyOption m_requested_option = (ams::ssl::sf::VerifyOption)3;
-            bool m_requested_default_verify;
+            ams::runx::HostNameDecision m_host_decision = ams::runx::HostNameDecision::NotSet;
+            /* Исходное имя в виде, пригодном для записи в лог. */
+            char m_original_host[ams::runx::ConfigLineLengthMax + 1]{};
+            bool m_handshake_logged = false;
         public:
-            SslConnectionImpl(std::unique_ptr<::Service> &&s,
-                            const sm::MitmProcessInfo &c, PcapFileWriter *writter)
-                : m_forward_service(std::move(s)), m_client_info(c), m_writer(writter) {
-                if (g_should_disable_ssl_verification) {
-                    Result res;
-                    if (R_FAILED(
-                            res = SetOptionReal(
-                                true, ams::ssl::sf::OptionType::SkipDefaultVerify))) {
-                        AMS_LOG("Failed to set SkipDefaultVerify! %d-%d\n",
-                                res.GetModule() + 2000, res.GetValue());
-                    }
-                    if (R_FAILED(res = SetVerifyOptionReal(
-                                    static_cast<ams::ssl::sf::VerifyOption>(0)))) {
-                        AMS_LOG("Failed to SetVerifyOptionReal(0)! %d-%d\n",
-                                res.GetModule() + 2000, res.GetValue());
-                    }
-                }
-            }
-            ~SslConnectionImpl() {
-                if (m_writer != nullptr) {
-                    delete m_writer;
-                }
-
-                serviceClose(m_forward_service.get());
-            }
+            SslConnectionImpl(std::unique_ptr<::Service> &&s, const sm::MitmProcessInfo &c) : m_forward_service(std::move(s)), m_client_info(c) { /* ... */ }
+            ~SslConnectionImpl() { serviceClose(m_forward_service.get()); }
 
             Result SetSocketDescriptor(u32 input_socket_fd, ams::sf::Out<u32> output_socket_fd);
             Result SetHostName(const ams::sf::InBuffer &hostname);
@@ -137,13 +115,18 @@ namespace ams::ssl::sf::impl {
             Result ExportKeyingMaterial(const ams::sf::InBuffer &label, const ams::sf::InBuffer &context, const ams::sf::OutBuffer &material);
             Result SetIoTimeout(u32 timeout);
             Result GetIoTimeout(ams::sf::Out<u32> timeout);
-
-            Result SetOptionReal(bool value, const ams::ssl::sf::OptionType &option);
-            Result GetOptionReal(const ams::ssl::sf::OptionType &value, ams::sf::Out<bool> option);
-            Result SetVerifyOptionReal(const ams::ssl::sf::VerifyOption &option);
-            Result SetPrivateOptionReal(const ams::ssl::sf::OptionType &option, u32 value);
             Result GetSessionTicket(const ams::sf::OutBuffer &session_ticket, ams::sf::Out<u32> out_session_ticket_size);
             Result SetSessionTicket(const ams::sf::InBuffer &session_ticket);
+
+        private:
+            /* Идентификатор (Title ID) процесса, которому принадлежит соединение. */
+            u64 GetProgramId() const { return m_client_info.program_id.value; }
+
+            /* Проверяет, что соединение не заблокировано. */
+            Result EnsureNotBlocked();
+
+            /* Записывает итог рукопожатия для соединений с заменой. */
+            void LogHandshakeResult(const char *command, Result result);
     };
 
     static_assert(ams::ssl::sf::IsISslConnection<ams::ssl::sf::impl::SslConnectionImpl>);

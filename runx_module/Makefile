@@ -1,27 +1,26 @@
 #---------------------------------------------------------------------------------
-# pull in common stratosphere sysmodule configuration
+# подключаем общую конфигурацию системного модуля stratosphere
 #---------------------------------------------------------------------------------
 THIS_MAKEFILE := $(abspath $(lastword $(MAKEFILE_LIST)))
 CURRENT_DIRECTORY := $(abspath $(dir $(THIS_MAKEFILE)))
 include $(dir $(abspath $(lastword $(MAKEFILE_LIST))))/../Atmosphere-libs/config/templates/stratosphere.mk
 
-export GIT_BRANCH   := $(shell git symbolic-ref --short HEAD)
+export RUNX_MODULE_GIT_BRANCH   := $(shell git symbolic-ref --short HEAD)
 
 ifeq ($(strip $(shell git status --porcelain 2> /dev/null)),)
-export GIT_REVISION := $(GIT_BRANCH)-$(shell git rev-parse --short HEAD)
+export RUNX_MODULE_GIT_REVISION := $(RUNX_MODULE_GIT_BRANCH)-$(shell git rev-parse --short HEAD)
 else
-export GIT_REVISION := $(GIT_BRANCH)-$(shell git rev-parse --short HEAD)-dirty
+export RUNX_MODULE_GIT_REVISION := $(RUNX_MODULE_GIT_BRANCH)-$(shell git rev-parse --short HEAD)-dirty
 endif
 
-CFLAGS		+= -DGIT_REVISION="\"${GIT_REVISION}\"" -DAMS_IMPL_ENABLE_LOG -DAMS_ENABLE_DETAILED_ASSERTIONS
-CXXFLAGS	+= -DGIT_REVISION="\"${GIT_REVISION}\"" -DAMS_IMPL_ENABLE_LOG -DAMS_ENABLE_DETAILED_ASSERTIONS
-LIBS		+= -lmbedtls -lmbedx509 -lmbedcrypto
+CFLAGS		+= -DGIT_REVISION="\"${RUNX_MODULE_GIT_REVISION}\"" -DAMS_IMPL_ENABLE_LOG -DAMS_ENABLE_DETAILED_ASSERTIONS
+CXXFLAGS	+= -DGIT_REVISION="\"${RUNX_MODULE_GIT_REVISION}\"" -DAMS_IMPL_ENABLE_LOG -DAMS_ENABLE_DETAILED_ASSERTIONS
 
 ATMOSPHERE_SYSTEM_MODULE_TARGETS := nsp
 
 #---------------------------------------------------------------------------------
-# no real need to edit anything past this point unless you need to add additional
-# rules for different file extensions
+# ниже этого места править ничего не нужно, если не добавляются правила
+# для других расширений файлов
 #---------------------------------------------------------------------------------
 ifneq ($(__RECURSIVE__),1)
 #---------------------------------------------------------------------------------
@@ -38,7 +37,7 @@ SFILES      :=	$(call FIND_SOURCE_FILES,$(SOURCES),s)
 BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
 
 #---------------------------------------------------------------------------------
-# use CXX for linking C++ projects, CC for standard C
+# для проектов на C++ используется CXX, для чистого C используется CC
 #---------------------------------------------------------------------------------
 ifeq ($(strip $(CPPFILES)),)
 #---------------------------------------------------------------------------------
@@ -111,7 +110,7 @@ else
 DEPENDS	:=	$(OFILES:.o=.d)
 
 #---------------------------------------------------------------------------------
-# main targets
+# основные цели
 #---------------------------------------------------------------------------------
 all	:	$(foreach target,$(ATMOSPHERE_SYSTEM_MODULE_TARGETS),$(OUTPUT).$(target))
 
@@ -129,7 +128,7 @@ $(OFILES) : $(ATMOSPHERE_LIBRARIES_DIR)/libstratosphere/$(ATMOSPHERE_LIBRARY_DIR
 	@echo built ... $(notdir $@)
 
 #---------------------------------------------------------------------------------
-# you need a rule like this for each extension you use as binary data
+# для каждого используемого расширения двоичных данных нужно такое правило
 #---------------------------------------------------------------------------------
 %.bin.o	:	%.bin
 #---------------------------------------------------------------------------------

@@ -34,15 +34,15 @@ jobs:
       - name: Uploading executable out directory
         uses: actions/upload-artifact@v7
         with:
-          name: network_mitm_raw_output.zip
-          path: network_mitm/out/*
+          name: runx_module_raw_output.zip
+          path: runx_module/out/*
           if-no-files-found: error
           compression-level: 9
 
       - name: Uploading release
         uses: actions/upload-artifact@v7
         with:
-          name: network_mitm.zip
+          name: runx_module.zip
           path: out/*.zip
           if-no-files-found: error
           compression-level: 0
