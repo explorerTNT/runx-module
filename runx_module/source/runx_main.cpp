@@ -16,7 +16,9 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include "runx_host_rules.hpp"
+#include "runx_lease_file.hpp"
 #include "runx_log.hpp"
+#include "runx_mitm_guard.hpp"
 #include "runx_ssl_for_system_service_impl.hpp"
 #include "runx_ssl_service_impl.hpp"
 #include <runx_version.h>
@@ -67,11 +69,22 @@ alignas(os::MemoryPageSize) constinit u8 g_malloc_buffer[MallocBufferSize];
 namespace init {
 
 void InitializeSystemModule() {
+    /* Момент запуска модуля: с него отсчитывается срок предохранителя. */
+    runx::MarkModuleStart();
+
     /* Инициализируем кучу файловой системы. */
     ssl::InitializeFsHeap();
 
     /* Инициализируем соединение с sm. */
     R_ABORT_UNLESS(sm::Initialize());
+
+    /* Первым делом снимаем предварительные объявления перехвата ssl и ssl:s, раньше ожидания карты памяти, чтения
+       конфигурации и открытия лога. Эти объявления делает boot2 по mitm.lst, и, пока они стоят, каждый клиент служб
+       ждёт. Объявление не привязано к процессу и не снимается само, если модуль выключен, завис или упал.
+       Для снятия нужны только sm: ни карта памяти, ни лог не требуются. После этого момента система в безопасности,
+       что бы модуль дальше ни сделал: без объявления клиенты попадают к настоящей службе.
+       sm снимает объявление только у зарегистрированной службы, поэтому попытка повторяется ограниченное время. */
+    const auto clear_report = runx::ClearFutureMitmDeclarations(runx::InitClearBudget);
 
     /* Инициализируем файловую систему. */
     fs::InitializeForSystem();
@@ -84,6 +97,9 @@ void InitializeSystemModule() {
 
     /* Лог открывается до чтения конфигурации: всё дальнейшее записывается в файл. */
     runx::InitializeLog();
+
+    /* Итог снятия объявлений пишется в лог, как только лог открыт. */
+    runx::LogFutureMitmClearReport(clear_report, true);
 }
 
 void FinalizeSystemModule() {
@@ -111,9 +127,9 @@ enum PortIndex {
     PortIndex_Count,
 };
 
-constexpr sm::ServiceName MitmSslServiceName = sm::ServiceName::Encode("ssl");
-constexpr sm::ServiceName MitmSslSystemServiceName =
-    sm::ServiceName::Encode("ssl:s");
+/* Имена перехватываемых служб общие для всего модуля: они нужны и при запуске, и предохранителю. */
+using runx::MitmSslServiceName;
+using runx::MitmSslSystemServiceName;
 
 struct ServerOptions {
     static constexpr size_t PointerBufferSize = 0x10000;
@@ -178,37 +194,43 @@ void LoopServerThreadForSystem(void *) {
     g_server_manager_for_system.LoopProcess();
 }
 
-void ProcessForServerOnAllThreads() {
-    bool has_system_manager = hos::GetVersion() >= hos::Version_15_0_0;
-
-    /* Создаём дополнительные потоки. */
+/* Создаёт дополнительные потоки обслуживания, не запуская их. Вызывается до регистрации перехвата:
+   если поток создать не удалось, ошибка возвращается как Result, и модуль завершается, ничего не перехватывая. */
+Result CreateServerThreads() {
     if constexpr (NumExtraThreads > 0) {
+        const bool has_system_manager = runx::HasSystemMitmService();
         const s32 priority =
             os::GetThreadCurrentPriority(os::GetCurrentThread());
         for (size_t i = 0; i < NumExtraThreads; i++) {
-            if (has_system_manager) {
-                R_ABORT_UNLESS(os::CreateThread(
-                    g_extra_threads + i,
-                    i % 2 ? LoopServerThreadForUser : LoopServerThreadForSystem,
-                    nullptr, g_extra_thread_stacks[i], ThreadStackSize,
-                    priority));
-            } else {
-                R_ABORT_UNLESS(os::CreateThread(
-                    g_extra_threads + i, LoopServerThreadForUser, nullptr,
-                    g_extra_thread_stacks[i], ThreadStackSize, priority));
+            /* Потоки с чётным номером обслуживают ssl:s, с нечётным ssl. Без ssl:s все потоки обслуживают ssl. */
+            const bool serves_system = has_system_manager && i % 2 == 0;
+            const Result result = os::CreateThread(
+                g_extra_threads + i,
+                serves_system ? LoopServerThreadForSystem : LoopServerThreadForUser,
+                nullptr, g_extra_thread_stacks[i], ThreadStackSize,
+                priority);
+            if (R_FAILED(result)) {
+                return result;
             }
         }
     }
 
-    /* Запускаем дополнительные потоки. */
+    R_SUCCEED();
+}
+
+void ProcessForServerOnAllThreads() {
+    /* Запускаем дополнительные потоки. К этому моменту правила прочитаны: запросы не обрабатываются по неполным правилам. */
     if constexpr (NumExtraThreads > 0) {
         for (size_t i = 0; i < NumExtraThreads; i++) {
             os::StartThread(g_extra_threads + i);
         }
     }
 
+    /* Сообщаем сторожу, что основной поток входит в цикл обслуживания. */
+    runx::NotifyServiceLoopEntered();
+
     /* Обслуживаем запросы в этом потоке. */
-    if (has_system_manager)
+    if (runx::HasSystemMitmService())
         LoopServerThreadForSystem(nullptr);
     else
         LoopServerThreadForUser(nullptr);
@@ -242,6 +264,57 @@ bool IsDisabledByFlag() {
     return true;
 }
 
+/* Завершает работу без перехвата. Объявления перехвата снимаются ещё раз: при первом снятии, в самом начале запуска,
+   служба могла быть ещё не зарегистрирована в sm. */
+void FinishWithoutMitm() {
+    runx::LogFutureMitmClearReport(runx::ClearFutureMitmDeclarations(runx::ExitClearBudget), false);
+}
+
+/* Читает файл аренды и списывает одну загрузку. Возвращает true, только если аренда выдана и списана.
+   Без файла аренды модуль выключен. */
+bool TryAcquireLease() {
+    runx::lease::Decision decision{};
+    const Result read_result = runx::ReadEnableFile(std::addressof(decision));
+    if (R_FAILED(read_result)) {
+        if (fs::ResultPathNotFound::Includes(read_result)) {
+            runx::LogLine("Файл atmosphere/config/runx-module/enable.txt не найден: модуль выключен, перехват не регистрируется");
+        } else {
+            runx::LogLine("Не удалось прочитать atmosphere/config/runx-module/enable.txt: ошибка %u-%u. Модуль выключен",
+                          static_cast<unsigned>(read_result.GetModule()), static_cast<unsigned>(read_result.GetDescription()));
+        }
+        return false;
+    }
+
+    switch (decision.verdict) {
+        case runx::lease::Verdict::Enabled:
+            break;
+        case runx::lease::Verdict::Empty:
+            runx::LogLine("Файл enable.txt пуст: модуль выключен, перехват не регистрируется");
+            return false;
+        case runx::lease::Verdict::NotANumber:
+            runx::LogLine("В файле enable.txt нет десятичного числа от 0 до 255: модуль выключен, перехват не регистрируется");
+            return false;
+        case runx::lease::Verdict::TooLarge:
+            runx::LogLine("В файле enable.txt число больше 255: модуль выключен, перехват не регистрируется");
+            return false;
+        case runx::lease::Verdict::Exhausted:
+            runx::LogLine("В файле enable.txt число 0, аренда исчерпана: модуль выключен, перехват не регистрируется");
+            return false;
+    }
+
+    /* Аренда списывается до регистрации перехвата, то есть до любой операции, которая может остановить загрузку. */
+    const Result write_result = runx::WriteEnableFile(decision.boots - 1);
+    if (R_FAILED(write_result)) {
+        runx::LogLine("Не удалось списать аренду в enable.txt: ошибка %u-%u. Модуль выключен, перехват не регистрируется",
+                      static_cast<unsigned>(write_result.GetModule()), static_cast<unsigned>(write_result.GetDescription()));
+        return false;
+    }
+
+    /* Число загрузок, на которое выдана аренда, включая текущую. */
+    runx::LogLine("Аренда: осталось загрузок: %u", decision.boots);
+    return true;
+}
+
 }
 
 void Main() {
@@ -253,36 +326,79 @@ void Main() {
 
     using namespace ssl::sf::impl;
 
+    /* Предохранитель запускается первым, до аренды: без сторожа модуль не включается, и аренда не тратится. */
+    const Result watchdog_result = runx::StartWatchdog();
+    if (R_FAILED(watchdog_result)) {
+        runx::LogLine("Не удалось запустить предохранитель: ошибка %u-%u. Модуль выключен, перехват не регистрируется",
+                      static_cast<unsigned>(watchdog_result.GetModule()), static_cast<unsigned>(watchdog_result.GetDescription()));
+        FinishWithoutMitm();
+        return;
+    }
+
+    /* При выходе из Main сторож останавливается и дожидается: модуль завершается сам, и снимать за ним перехват не нужно. */
+    ON_SCOPE_EXIT { runx::StopWatchdog(); };
+
     /* Аварийный выключатель проверяется первым: с ним модуль ничего не перехватывает. */
     if (IsDisabledByFlag()) {
         runx::LogLine("Найден файл disable.flag: модуль выключен, перехват не регистрируется");
+        FinishWithoutMitm();
+        return;
+    }
+
+    /* Выключатель главнее аренды. Без действующей аренды модуль тоже выключен. */
+    if (!TryAcquireLease()) {
+        FinishWithoutMitm();
         return;
     }
 
     runx::LogLine("Модуль RunX %d.%d.%d запущен: перехват ssl и ssl:s включён для всех процессов", RUNX_MODULE_VERSION_MAJOR, RUNX_MODULE_VERSION_MINOR, RUNX_MODULE_VERSION_MICRO);
 
-    /* Правила читаются один раз при старте. */
-    runx::g_host_rules.Load();
-
-    /* Регистрируем перехват. При неудаче модуль записывает причину и завершается без аварийного отчёта:
-       чаще всего перехват уже занят другим модулем. */
-    const Result user_result = g_server_manager_for_user.RegisterMitmServer<SslServiceImpl>(
-        PortIndex_SslMitm, MitmSslServiceName);
-    if (R_FAILED(user_result)) {
-        runx::LogLine("Не удалось зарегистрировать перехват ssl: ошибка %u-%u. Возможно, его уже перехватывает другой модуль. Модуль завершается",
-                      static_cast<unsigned>(user_result.GetModule()), static_cast<unsigned>(user_result.GetDescription()));
+    /* Потоки обслуживания создаются до регистрации перехвата: если их создать не удалось, модуль завершается,
+       пока клиенты от него не зависят. */
+    const Result threads_result = CreateServerThreads();
+    if (R_FAILED(threads_result)) {
+        runx::LogLine("Не удалось создать потоки обслуживания: ошибка %u-%u. Модуль завершается, перехват не регистрируется",
+                      static_cast<unsigned>(threads_result.GetModule()), static_cast<unsigned>(threads_result.GetDescription()));
+        FinishWithoutMitm();
         return;
     }
 
-    if (hos::GetVersion() >= hos::Version_15_0_0) {
-        const Result system_result = g_server_manager_for_system.RegisterMitmServer<SslServiceImpl>(
-            PortIndex_SslSystemMitm, MitmSslSystemServiceName);
-        if (R_FAILED(system_result)) {
-            /* Перехват ssl уже работает, поэтому модуль продолжает обслуживать его один. */
-            runx::LogLine("Не удалось зарегистрировать перехват ssl:s: ошибка %u-%u. Модуль работает только с ssl",
-                          static_cast<unsigned>(system_result.GetModule()), static_cast<unsigned>(system_result.GetDescription()));
+    /* Регистрируем перехват. При неудаче модуль записывает причину и завершается без аварийного отчёта:
+       чаще всего перехват уже занят другим модулем. */
+    Result user_result = ResultSuccess();
+    Result system_result = ResultSuccess();
+    {
+        /* Регистрация идёт под общей с предохранителем блокировкой. */
+        if (!runx::LockMitmRegistration()) {
+            /* Предохранитель уже сработал и завершит процесс сам. */
+            return;
+        }
+        ON_SCOPE_EXIT { runx::UnlockMitmRegistration(); };
+
+        user_result = g_server_manager_for_user.RegisterMitmServer<SslServiceImpl>(
+            PortIndex_SslMitm, MitmSslServiceName);
+        if (R_SUCCEEDED(user_result) && runx::HasSystemMitmService()) {
+            system_result = g_server_manager_for_system.RegisterMitmServer<SslServiceImpl>(
+                PortIndex_SslSystemMitm, MitmSslSystemServiceName);
         }
     }
+
+    if (R_FAILED(user_result)) {
+        runx::LogLine("Не удалось зарегистрировать перехват ssl: ошибка %u-%u. Возможно, его уже перехватывает другой модуль. Модуль завершается",
+                      static_cast<unsigned>(user_result.GetModule()), static_cast<unsigned>(user_result.GetDescription()));
+        FinishWithoutMitm();
+        return;
+    }
+
+    if (R_FAILED(system_result)) {
+        /* Перехват ssl уже работает, поэтому модуль продолжает обслуживать его один. */
+        runx::LogLine("Не удалось зарегистрировать перехват ssl:s: ошибка %u-%u. Модуль работает только с ssl",
+                      static_cast<unsigned>(system_result.GetModule()), static_cast<unsigned>(system_result.GetDescription()));
+    }
+
+    /* Правила читаются один раз при старте, после регистрации перехвата. Пока они не прочитаны, потоки обслуживания
+       не запущены: запросы не обрабатываются по неполным правилам. */
+    runx::g_host_rules.Load();
 
     /* Бесконечно обслуживаем запросы. */
     runx::LogLine("Модуль готов принимать запросы");

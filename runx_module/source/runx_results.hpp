@@ -23,6 +23,9 @@ namespace ams::runx {
     /* Модуль не передал запрос службе TLS: имя сервера запрещено правилами. */
     R_DEFINE_ERROR_RESULT(HostNameBlocked, 1);
 
+    /* После записи файл аренды содержит не то, что было в него записано. */
+    R_DEFINE_ERROR_RESULT(EnableFileUnverified, 2);
+
     /* Результат ssl 123-204 (ResultIoWouldBlock): в неблокирующем режиме служба ждёт данные, итога рукопожатия ещё нет. */
     constexpr inline Result SslResultIoWouldBlock = ::ams::result::impl::ResultTraits::MakeValue(123, 204);
 

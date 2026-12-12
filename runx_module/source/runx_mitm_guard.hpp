@@ -1,0 +1,72 @@
+/*
+ * Copyright (c) 2026 RunX Network contributors
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License,
+ * version 2, as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+#pragma once
+#include <stratosphere.hpp>
+
+namespace ams::runx {
+
+    /* Службы, которые модуль перехватывает. */
+    constexpr inline sm::ServiceName MitmSslServiceName       = sm::ServiceName::Encode("ssl");
+    constexpr inline sm::ServiceName MitmSslSystemServiceName = sm::ServiceName::Encode("ssl:s");
+
+    /* Служба ssl:s появилась в системном ПО 15.0.0, на более старых версиях её нет. */
+    bool HasSystemMitmService();
+
+    /* Итог снятия предварительных объявлений перехвата. Такие объявления делает boot2 по mitm.lst. */
+    struct FutureMitmClearReport {
+        Result results[2]; /* Результат для ssl и ssl:s. Успех значит, что объявление снято либо его и не было. */
+        bool pending[2];   /* Служба ещё не зарегистрирована в sm, её объявление могло остаться. */
+    };
+
+    /* Время повторения снятия объявлений: при запуске модуля и перед выходом без перехвата. */
+    constexpr inline TimeSpan InitClearBudget = TimeSpan::FromSeconds(2);
+    constexpr inline TimeSpan ExitClearBudget = TimeSpan::FromSeconds(2);
+
+    /* Снимает предварительные объявления обеих служб. Повторяет попытку, пока какая-то из служб не зарегистрирована
+       в sm, но не дольше retry_budget. Ошибки не прерывают работу модуля, они попадают в отчёт. */
+    FutureMitmClearReport ClearFutureMitmDeclarations(TimeSpan retry_budget);
+
+    /* Пишет итог снятия объявлений в лог. Успешный итог пишется только при log_success, равном true. */
+    void LogFutureMitmClearReport(const FutureMitmClearReport &report, bool log_success);
+
+    /* Предохранитель: поток-сторож. */
+
+    /* Время с момента запуска модуля, за которое основной поток должен войти в цикл обслуживания. */
+    constexpr inline TimeSpan WatchdogTimeout = TimeSpan::FromSeconds(20);
+
+    /* Отмечает момент запуска модуля. Первая строка InitializeSystemModule: с этого момента отсчитывается
+       срок предохранителя. */
+    void MarkModuleStart();
+
+    /* Запускает сторожа. Если основной поток не войдёт в цикл обслуживания за WatchdogTimeout с момента запуска
+       модуля, сторож снимет перехват обеих служб и их предварительные объявления, запишет строку в лог и завершит
+       процесс. После этого новые подключения идут к настоящей службе. Сторож зависит только от sm и не обращается
+       к файловой системе, пока перехват не снят. */
+    Result StartWatchdog();
+
+    /* Сообщает сторожу, что основной поток вошёл в цикл обслуживания. */
+    void NotifyServiceLoopEntered();
+
+    /* Выключает сторожа и ждёт, пока он закончит. Вызывается при выходе из Main: дальше основной поток разбирает
+       лог, sm и кучу файловой системы, а сторож ими пользуется. Если сторож уже сработал, он завершит процесс сам. */
+    void StopWatchdog();
+
+    /* Регистрация перехвата идёт под общей с сторожем блокировкой. Сторож не снимет перехват посреди регистрации,
+       а основной поток не зарегистрирует перехват после того, как сторож его снял.
+       Возвращает false, если сторож уже сработал: тогда перехват регистрировать нельзя. */
+    bool LockMitmRegistration();
+    void UnlockMitmRegistration();
+}

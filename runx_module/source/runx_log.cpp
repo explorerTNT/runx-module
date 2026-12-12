@@ -14,6 +14,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include "runx_log.hpp"
+#include <atomic>
 #include <stratosphere.hpp>
 
 namespace ams::diag::impl {
@@ -26,6 +27,13 @@ namespace {
 
 constexpr size_t LogPathLengthMax = 0x80;
 constexpr s64 LogFileSizeMax = 512_KB;
+
+/* Сведения об отключении файлового лога из-за ошибки записи. */
+std::atomic<bool> g_log_disabled_notice{false};
+std::atomic<unsigned> g_log_disabled_module{0};
+std::atomic<unsigned> g_log_disabled_description{0};
+
+void NoteLogDisabled(Result result);
 
 /* Строка с именем до 255 символов и пояснением укладывается в эти размеры. */
 constexpr size_t LogLineLengthMax = 1024;
@@ -67,13 +75,12 @@ class LogFile {
         }
 
         void Close() {
-            if (m_is_open) {
-                fs::CloseFile(m_handle);
-                m_is_open = false;
-            }
+            std::scoped_lock lk(m_mutex);
+            this->CloseFile();
         }
 
-        /* Дописывает данные. При ошибке записи данные теряются, работа модуля продолжается. */
+        /* Дописывает данные. При ошибке записи файловый лог отключается до конца работы модуля.
+           Сообщение об этом печатается не здесь, а в LogLine: см. ReportLogDisabled. */
         void Write(const void *data, size_t size) {
             std::scoped_lock lk(m_mutex);
 
@@ -81,23 +88,34 @@ class LogFile {
                 return;
             }
 
-            if (m_offset + static_cast<s64>(size) > LogFileSizeMax) {
-                /* Если ротация не удалась, запись продолжается в прежний файл: предельный размер при этом не выдерживается. */
-                if (R_FAILED(this->Rotate())) {
-                    const auto reopen_result = this->Reopen();
-                    AMS_UNUSED(reopen_result);
-                }
-            }
-
-            if (!m_is_open) {
-                return;
-            }
-
-            if (R_SUCCEEDED(fs::WriteFile(m_handle, m_offset, data, size, fs::WriteOption::Flush))) {
-                m_offset += static_cast<s64>(size);
+            const Result result = this->WriteData(data, size);
+            if (R_FAILED(result)) {
+                this->CloseFile();
+                NoteLogDisabled(result);
             }
         }
     private:
+        void CloseFile() {
+            if (m_is_open) {
+                fs::CloseFile(m_handle);
+                m_is_open = false;
+            }
+        }
+
+        Result WriteData(const void *data, size_t size) {
+            if (m_offset + static_cast<s64>(size) > LogFileSizeMax) {
+                /* Если ротация не удалась, запись продолжается в прежний файл. Если и его открыть не удалось, лог отключается. */
+                if (R_FAILED(this->Rotate())) {
+                    R_TRY(this->Reopen());
+                }
+            }
+
+            R_TRY(fs::WriteFile(m_handle, m_offset, data, size, fs::WriteOption::Flush));
+            m_offset += static_cast<s64>(size);
+
+            R_SUCCEED();
+        }
+
         /* Открывает файл лога, создавая его при необходимости. Запись продолжается с конца файла. */
         Result Reopen() {
             const auto create_result = fs::CreateFile(m_path, 0);
@@ -116,7 +134,7 @@ class LogFile {
 
         /* Текущий файл становится резервной копией, записи начинаются в новом файле. */
         Result Rotate() {
-            this->Close();
+            this->CloseFile();
 
             /* Прежняя резервная копия больше не нужна. */
             const auto delete_result = fs::DeleteFile(m_rotated_path);
@@ -136,6 +154,30 @@ class LogFile {
 
 constinit LogFile g_log_file;
 
+void NoteLogDisabled(Result result) {
+    g_log_disabled_module.store(static_cast<unsigned>(result.GetModule()));
+    g_log_disabled_description.store(static_cast<unsigned>(result.GetDescription()));
+    g_log_disabled_notice.store(true);
+}
+
+/* Печатает сообщение об отключении файлового лога, если запись в файл не удалась.
+   Наблюдатель журнала не может напечатать его сам: он вызывается под блокировкой списка наблюдателей, и замена
+   наблюдателя внутри его же вызова привела бы к взаимной блокировке. Поэтому сообщение печатается здесь, когда
+   вызов наблюдателя завершён. */
+void ReportLogDisabled(const char *unwritten_line, size_t unwritten_length) {
+    if (!g_log_disabled_notice.exchange(false)) {
+        return;
+    }
+
+    /* В файл больше не пишется, и наблюдателем по умолчанию снова становится системный. */
+    diag::impl::ResetDefaultLogObserver();
+
+    /* Строка, которая не попала в файл, отправляется ещё раз: теперь она идёт мимо файла. */
+    AMS_PUT(unwritten_line, unwritten_length);
+    AMS_LOG("Запись в файл лога не удалась: ошибка %u-%u. Файловый лог отключён до конца работы модуля",
+            g_log_disabled_module.load(), g_log_disabled_description.load());
+}
+
 /* Наблюдатель AMS_LOG: сообщения дописываются в файл лога. */
 void FileLogObserver(const diag::LogMetaData &meta, const diag::LogBody &body, void *) {
     AMS_UNUSED(meta);
@@ -152,6 +194,7 @@ void InitializeLog() {
 }
 
 void FinalizeLog() {
+    g_log_disabled_notice.store(false);
     diag::impl::ResetDefaultLogObserver();
     g_log_file.Close();
 }
@@ -177,6 +220,9 @@ void LogLine(const char *format, ...) {
 
     /* Строка передаётся наблюдателям журнала Atmosphere тем же каналом, что и AMS_LOG. */
     AMS_PUT(line, length);
+
+    /* Если запись в файл не удалась, сообщение об этом печатается теперь, когда наблюдатель уже вернулся. */
+    ReportLogDisabled(line, length);
 }
 
 void LogConnectionLine(u64 program_id, const char *host, const char *format, ...) {
