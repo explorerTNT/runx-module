@@ -322,16 +322,16 @@ bool TryAcquireLease() {
    зарегистрированную службу. Пока модуль ждёт, клиенты работают с настоящей службой напрямую. */
 bool WaitForMitmServices() {
     constexpr TimeSpan WaitBudget = TimeSpan::FromSeconds(30);
-    constexpr TimeSpan PollPeriod = TimeSpan::FromMilliseconds(200);
+    constexpr TimeSpan PollPeriod = TimeSpan::FromMilliSeconds(200);
 
     TimeSpan waited = TimeSpan::FromSeconds(0);
     while (true) {
         bool has_ssl = false;
         bool has_ssl_system = true;
-        const Result user_result = sm::HasService(std::addressof(has_ssl), MitmSslServiceName);
+        const Result user_result = sm::HasService(std::addressof(has_ssl), runx::MitmSslServiceName);
         Result system_result = ResultSuccess();
         if (runx::HasSystemMitmService()) {
-            system_result = sm::HasService(std::addressof(has_ssl_system), MitmSslSystemServiceName);
+            system_result = sm::HasService(std::addressof(has_ssl_system), runx::MitmSslSystemServiceName);
         }
 
         if (has_ssl && has_ssl_system) {
