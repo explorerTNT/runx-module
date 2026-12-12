@@ -223,6 +223,27 @@ void ProcessForServerOnAllThreads() {
 
 } // namespace ssl::sf::impl
 
+namespace {
+
+/* Аварийный выключатель: если на карте есть этот файл, модуль завершается, ничего не перехватывая. */
+constexpr const char *DisableFlagPathFormat = "%s:/atmosphere/config/runx-module/disable.flag";
+
+bool IsDisabledByFlag() {
+    char path[0x80];
+    util::SNPrintf(path, sizeof(path), DisableFlagPathFormat, ams::fs::impl::SdCardFileSystemMountName);
+
+    fs::FileHandle handle;
+    const Result result = fs::OpenFile(std::addressof(handle), path, fs::OpenMode_Read);
+    if (R_FAILED(result)) {
+        return false;
+    }
+
+    fs::CloseFile(handle);
+    return true;
+}
+
+}
+
 void Main() {
     /* Задаём имя потока. */
     os::SetThreadNamePointer(os::GetCurrentThread(),
@@ -232,20 +253,35 @@ void Main() {
 
     using namespace ssl::sf::impl;
 
+    /* Аварийный выключатель проверяется первым: с ним модуль ничего не перехватывает. */
+    if (IsDisabledByFlag()) {
+        runx::LogLine("Найден файл disable.flag: модуль выключен, перехват не регистрируется");
+        return;
+    }
+
     runx::LogLine("Модуль RunX %d.%d.%d запущен: перехват ssl и ssl:s включён для всех процессов", RUNX_MODULE_VERSION_MAJOR, RUNX_MODULE_VERSION_MINOR, RUNX_MODULE_VERSION_MICRO);
 
     /* Правила читаются один раз при старте. */
     runx::g_host_rules.Load();
 
-    /* Создаём mitm-серверы. */
-    R_ABORT_UNLESS(
-        (g_server_manager_for_user.RegisterMitmServer<SslServiceImpl>(
-            PortIndex_SslMitm, MitmSslServiceName)));
+    /* Регистрируем перехват. При неудаче модуль записывает причину и завершается без аварийного отчёта:
+       чаще всего перехват уже занят другим модулем. */
+    const Result user_result = g_server_manager_for_user.RegisterMitmServer<SslServiceImpl>(
+        PortIndex_SslMitm, MitmSslServiceName);
+    if (R_FAILED(user_result)) {
+        runx::LogLine("Не удалось зарегистрировать перехват ssl: ошибка %u-%u. Возможно, его уже перехватывает другой модуль. Модуль завершается",
+                      static_cast<unsigned>(user_result.GetModule()), static_cast<unsigned>(user_result.GetDescription()));
+        return;
+    }
 
     if (hos::GetVersion() >= hos::Version_15_0_0) {
-        R_ABORT_UNLESS(
-            (g_server_manager_for_system.RegisterMitmServer<SslServiceImpl>(
-                PortIndex_SslSystemMitm, MitmSslSystemServiceName)));
+        const Result system_result = g_server_manager_for_system.RegisterMitmServer<SslServiceImpl>(
+            PortIndex_SslSystemMitm, MitmSslSystemServiceName);
+        if (R_FAILED(system_result)) {
+            /* Перехват ssl уже работает, поэтому модуль продолжает обслуживать его один. */
+            runx::LogLine("Не удалось зарегистрировать перехват ssl:s: ошибка %u-%u. Модуль работает только с ssl",
+                          static_cast<unsigned>(system_result.GetModule()), static_cast<unsigned>(system_result.GetDescription()));
+        }
     }
 
     /* Бесконечно обслуживаем запросы. */
