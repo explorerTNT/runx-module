@@ -19,6 +19,7 @@
 #include "runx_lease_file.hpp"
 #include "runx_log.hpp"
 #include "runx_mitm_guard.hpp"
+#include "runx_process_filter.hpp"
 #include "runx_ssl_for_system_service_impl.hpp"
 #include "runx_ssl_service_impl.hpp"
 #include <runx_version.h>
@@ -383,7 +384,11 @@ void Main() {
         return;
     }
 
-    runx::LogLine("Модуль RunX %d.%d.%d запущен: перехват ssl и ssl:s включён для всех процессов", RUNX_MODULE_VERSION_MAJOR, RUNX_MODULE_VERSION_MINOR, RUNX_MODULE_VERSION_MICRO);
+    runx::LogLine("Модуль RunX %d.%d.%d запущен: перехват ssl и ssl:s включён для процессов из списка", RUNX_MODULE_VERSION_MAJOR, RUNX_MODULE_VERSION_MINOR, RUNX_MODULE_VERSION_MICRO);
+
+    /* Список процессов читается до регистрации перехвата: решение «перехватывать ли клиента» принимается,
+       как только перехват зарегистрирован. */
+    runx::g_process_filter.Load();
 
     /* Потоки обслуживания создаются до регистрации перехвата: если их создать не удалось, модуль завершается,
        пока клиенты от него не зависят. */

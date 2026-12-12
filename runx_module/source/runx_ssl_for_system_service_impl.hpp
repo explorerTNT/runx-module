@@ -17,6 +17,7 @@
  */
 #pragma once
 #include <stratosphere.hpp>
+#include "runx_process_filter.hpp"
 #include "runx_ssl_types.hpp"
 #include "runx_ssl_context_impl.hpp"
 #include "runx_ssl_context_for_system_impl.hpp"
@@ -34,8 +35,11 @@ namespace ams::ssl::sf::impl {
         public:
             SslServiceForSystemImpl(std::shared_ptr<::Service> &&s, const sm::MitmProcessInfo &c) : MitmServiceImplBase(std::move(s), c) { /* ... */ }
 
-            /* Перехват включён всегда и для всех процессов, включая системные. Настройки выключения нет. */
-            static bool ShouldMitm(const ams::sm::MitmProcessInfo &) { return true; }
+            /* Перехватываются только процессы из списка в processes.txt; без файла списка перехватываются только игры.
+               Остальные процессы работают с настоящей службой напрямую. */
+            static bool ShouldMitm(const ams::sm::MitmProcessInfo &client_info) {
+                return ams::runx::g_process_filter.ShouldMitm(client_info.program_id);
+            }
 
             Result CreateContext(const ams::ssl::sf::SslVersion &version, const ams::sf::ClientProcessId &client_pid, ams::sf::Out<ams::sf::SharedPointer<ams::ssl::sf::ISslContext>> out);
             Result GetCertificates(const ams::sf::InArray<ams::ssl::sf::CaCertificateId> &ids, ams::sf::Out<u32> certificates_count, const ams::sf::OutBuffer &certificates);
