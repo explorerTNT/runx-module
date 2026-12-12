@@ -32,10 +32,16 @@ namespace ams::runx {
 
             bool ShouldMitm(ncm::ProgramId program_id) const;
 
+            /* Подробный режим: писать в лог каждый вопрос диспетчера, а не только положительные решения. */
+            bool ShouldLogAllQueries() const { return m_log_all_queries; }
+
         private:
+            void LoadLogMode();
+
             ncm::ProgramId m_program_ids[ProgramIdCountMax]{};
             size_t m_program_id_count = 0;
             bool m_allow_applications = true;
+            bool m_log_all_queries = false;
     };
 
     extern ProcessFilter g_process_filter;

@@ -44,6 +44,9 @@ namespace ams::runx {
        его при загрузке консоли. */
     void LogMitmDecision(const char *service_name, u64 program_id, bool should_mitm);
 
+    /* Подробный режим: LogMitmDecision пишет каждое решение, включая отказы системным процессам. */
+    void SetLogAllMitmDecisions(bool enabled);
+
     /* Дописывает строку вида "Процесс <идентификатор>, имя <имя>: <пояснение>". */
     void LogConnectionLine(u64 program_id, const char *host, const char *format, ...) __attribute__((format(printf, 3, 4)));
 

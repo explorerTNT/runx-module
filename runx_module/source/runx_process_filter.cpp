@@ -80,6 +80,8 @@ const char *LimitReason     = "превышен предел количеств�
 }
 
 void ProcessFilter::Load() {
+    this->LoadLogMode();
+
     char path[0x80];
     util::SNPrintf(path, sizeof(path), ConfigPathFormat, ams::fs::impl::SdCardFileSystemMountName);
 
@@ -153,6 +155,24 @@ void ProcessFilter::Load() {
 
     LogLine("Список процессов: перехватываются %u идентификаторов, игры %s",
             static_cast<unsigned>(m_program_id_count), m_allow_applications ? "перехватываются" : "не перехватываются");
+}
+
+/* Подробный режим включается файлом log-all-queries.flag рядом с остальной конфигурацией. */
+void ProcessFilter::LoadLogMode() {
+    char path[0x80];
+    util::SNPrintf(path, sizeof(path), "%s:/atmosphere/config/runx-module/log-all-queries.flag", ams::fs::impl::SdCardFileSystemMountName);
+
+    fs::FileHandle handle;
+    const Result result = fs::OpenFile(std::addressof(handle), path, fs::OpenMode_Read);
+    if (R_FAILED(result)) {
+        return;
+    }
+
+    fs::CloseFile(handle);
+    m_log_all_queries = true;
+
+    SetLogAllMitmDecisions(true);
+    LogLine("Подробный режим: в лог пишется каждый вопрос диспетчера служб");
 }
 
 bool ProcessFilter::ShouldMitm(ncm::ProgramId program_id) const {

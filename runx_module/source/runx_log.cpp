@@ -587,10 +587,17 @@ void LogLine(const char *format, ...) {
     PutLogRecord(line, length);
 }
 
+constinit std::atomic<bool> g_log_all_mitm_decisions{false};
+
+void SetLogAllMitmDecisions(bool enabled) {
+    g_log_all_mitm_decisions.store(enabled, std::memory_order_relaxed);
+}
+
 void LogMitmDecision(const char *service_name, u64 program_id, bool should_mitm) {
     /* Отказ системному процессу не пишется: при загрузке консоли таких решений сотни, и они заполнили бы лог.
-       Пишутся положительные решения и все решения по играм. */
-    if (!should_mitm && !ncm::IsApplicationId(ncm::ProgramId{program_id})) {
+       Пишутся положительные решения и все решения по играм. В подробном режиме пишётся каждое решение. */
+    const bool log_all = g_log_all_mitm_decisions.load(std::memory_order_relaxed);
+    if (!log_all && !should_mitm && !ncm::IsApplicationId(ncm::ProgramId{program_id})) {
         return;
     }
 
