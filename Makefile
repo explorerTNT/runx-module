@@ -27,8 +27,8 @@ pack: build
 	@cp runx_module/out/nintendo_nx_arm64_armv8a/release/runx_module.nsp $(TITLE_DIR)/exefs.nsp
 	@touch $(TITLE_DIR)/flags/boot2.flag
 	@rm -f $(TITLE_DIR)/mitm.lst
-	@echo "ssl" >> $(TITLE_DIR)/mitm.lst
-	@echo "ssl:s" >> $(TITLE_DIR)/mitm.lst
+	# Файл mitm.lst не поставляется: он заставляет систему ждать перехвата с начала загрузки,
+	# а модуль выключен по умолчанию. Перехват регистрируется сам, когда модуль включён.
 
 dist: pack
 	@cd $(SD_ROOT); zip -r ../runx_module-$(RUNX_MODULE_VERSION).zip ./* > /dev/null; cd ../;

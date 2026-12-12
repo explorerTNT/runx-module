@@ -317,6 +317,38 @@ bool TryAcquireLease() {
 
 }
 
+/* Ждёт, пока настоящая служба ssl (и ssl:s, если она есть в этой версии системы) не зарегистрируется в sm.
+   Boot2 запускает модуль раньше, чем успевает зарегистрироваться сама служба, а перехват ставится только на
+   зарегистрированную службу. Пока модуль ждёт, клиенты работают с настоящей службой напрямую. */
+bool WaitForMitmServices() {
+    constexpr TimeSpan WaitBudget = TimeSpan::FromSeconds(30);
+    constexpr TimeSpan PollPeriod = TimeSpan::FromMilliseconds(200);
+
+    TimeSpan waited = TimeSpan::FromSeconds(0);
+    while (true) {
+        bool has_ssl = false;
+        bool has_ssl_system = true;
+        const Result user_result = sm::HasService(std::addressof(has_ssl), MitmSslServiceName);
+        Result system_result = ResultSuccess();
+        if (runx::HasSystemMitmService()) {
+            system_result = sm::HasService(std::addressof(has_ssl_system), MitmSslSystemServiceName);
+        }
+
+        if (has_ssl && has_ssl_system) {
+            return true;
+        }
+        if (waited >= WaitBudget) {
+            runx::LogLine("Служба ssl не зарегистрировалась в sm за 30 секунд (ошибки проверки: %u-%u, %u-%u). Модуль выключен, перехват не регистрируется",
+                          static_cast<unsigned>(user_result.GetModule()), static_cast<unsigned>(user_result.GetDescription()),
+                          static_cast<unsigned>(system_result.GetModule()), static_cast<unsigned>(system_result.GetDescription()));
+            return false;
+        }
+
+        os::SleepThread(PollPeriod);
+        waited += PollPeriod;
+    }
+}
+
 void Main() {
     /* Задаём имя потока. */
     os::SetThreadNamePointer(os::GetCurrentThread(),
@@ -359,6 +391,12 @@ void Main() {
     if (R_FAILED(threads_result)) {
         runx::LogLine("Не удалось создать потоки обслуживания: ошибка %u-%u. Модуль завершается, перехват не регистрируется",
                       static_cast<unsigned>(threads_result.GetModule()), static_cast<unsigned>(threads_result.GetDescription()));
+        FinishWithoutMitm();
+        return;
+    }
+
+    /* Настоящая служба должна быть зарегистрирована в sm, иначе перехват не поставится. */
+    if (!WaitForMitmServices()) {
         FinishWithoutMitm();
         return;
     }
