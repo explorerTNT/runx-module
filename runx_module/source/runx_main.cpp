@@ -152,10 +152,13 @@ struct ServerOptions {
     static constexpr bool CanManageMitmServers = true;
 };
 
-/* Одновременные сеансы на одну службу. Игра открывает у службы ssl один-два сеанса, так что восьми хватает
-   с запасом. Память менеджера растёт с числом сеансов: на каждый сеанс приходится буфер размером
-   PointerBufferSize. */
-constexpr size_t MaxSessionsPerManager = 8;
+/* Одновременные сеансы на одну службу. Игра открывает у службы ssl один-два сеанса. Для перехвата
+   отдельных системных процессов запас нужен больше: каждый из них держит свой сеанс службы ssl:s.
+   Память менеджера растёт с числом сеансов, но буфер сеанса нулевой, поэтому сеанс стоит немного.
+   Если сеанс закончился во время приёма подключения, модуль завершается аварийно, поэтому запас
+   держится кратным ожидаемому числу клиентов. */
+constexpr size_t MaxSessionsPerManager = 32;
+static_assert(PortIndex_Count + MaxSessionsPerManager <= 64, "Предел числа сеансов менеджера в библиотеке");
 
 class ServerManager final
     : public ams::sf::hipc::ServerManager<PortIndex_Count, ServerOptions, MaxSessionsPerManager> {
