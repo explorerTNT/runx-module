@@ -135,4 +135,6 @@ Result SslContextImpl::GeneratePrivateKeyAndCert(u32 val, const ams::sf::InBuffe
     R_SUCCEED();
 }
 
+RUNX_PASSTHROUGH_DEFINITIONS_CONTEXT(SslContextImpl)
+
 } // namespace ams::ssl::sf::impl

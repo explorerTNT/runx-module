@@ -455,4 +455,6 @@ Result SslConnectionImpl::SetSessionTicket(const ams::sf::InBuffer &session_tick
     R_SUCCEED();
 }
 
+RUNX_PASSTHROUGH_DEFINITIONS_CONNECTION(SslConnectionImpl)
+
 }

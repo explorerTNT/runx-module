@@ -52,6 +52,10 @@ namespace ams::runx {
     void SetLogCommands(bool enabled);
     void TraceCommand(u64 program_id, const char *object, const char *command);
 
+    /* Пишет в лог команду, у которой в модуле нет обработчика, и возвращает результат, по которому библиотека
+       передаёт запрос настоящей службе без изменений. Это то же поведение, что и при отсутствии обработчика. */
+    Result TracePassthrough(u64 program_id, const char *object, u32 command);
+
     /* Дописывает строку вида "Процесс <идентификатор>, имя <имя>: <пояснение>". */
     void LogConnectionLine(u64 program_id, const char *host, const char *format, ...) __attribute__((format(printf, 3, 4)));
 

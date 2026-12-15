@@ -58,4 +58,6 @@ Result SslServiceImpl::GetCertificateBufSize(const ams::sf::InArray<ams::ssl::sf
     R_RETURN(sm::mitm::ResultShouldForwardToSession());
 }
 
+RUNX_PASSTHROUGH_DEFINITIONS_SERVICE(SslServiceImpl)
+
 } // namespace ams::ssl::sf::impl

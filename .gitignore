@@ -46,6 +46,12 @@
 *.nsp
 *.kip
 
+# Результаты сборки программы проверки
+runx_probe/build/
+*.nro
+*.nacp
+
+
 # Debug files
 *.dSYM/
 *.su

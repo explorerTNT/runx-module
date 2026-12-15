@@ -30,6 +30,10 @@ pack: build
 	# Файл mitm.lst не поставляется: он заставляет систему ждать перехвата с начала загрузки,
 	# а модуль выключен по умолчанию. Перехват регистрируется сам, когда модуль включён.
 
+# Программа проверки замены имени: домашняя программа, собирается отдельно от модуля.
+probe:
+	$(MAKE) -C runx_probe
+
 dist: pack
 	@cd $(SD_ROOT); zip -r ../runx_module-$(RUNX_MODULE_VERSION).zip ./* > /dev/null; cd ../;
 
@@ -37,4 +41,4 @@ clean:
 	$(MAKE) -C Atmosphere-libs/libstratosphere clean
 	$(MAKE) -C runx_module clean
 
-.PHONY: all build pack dist clean
+.PHONY: all build probe pack dist clean

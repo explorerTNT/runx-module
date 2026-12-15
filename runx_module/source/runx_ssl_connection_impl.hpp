@@ -20,6 +20,7 @@
 #include "runx_host_rules.hpp"
 #include "runx_log.hpp"
 #include "runx_results.hpp"
+#include "runx_ssl_passthrough.hpp"
 #include "runx_ssl_types.hpp"
 
 #define AMS_INTERFACE_ISSLCONNECTION_INFO(C, H) \
@@ -60,7 +61,8 @@
     AMS_SF_METHOD_INFO(C, H, 34, Result, SetIoTimeout, (u32 timeout), (timeout), hos::Version_16_0_0) \
     AMS_SF_METHOD_INFO(C, H, 35, Result, GetIoTimeout, (ams::sf::Out<u32> timeout), (timeout), hos::Version_16_0_0) \
     AMS_SF_METHOD_INFO(C, H, 36, Result, GetSessionTicket, (const ams::sf::OutBuffer &session_ticket, ams::sf::Out<u32> out_session_ticket_size), (session_ticket, out_session_ticket_size), hos::Version_20_0_0) \
-    AMS_SF_METHOD_INFO(C, H, 37, Result, SetSessionTicket, (const ams::sf::InBuffer &session_ticket), (session_ticket), hos::Version_20_0_0)
+    AMS_SF_METHOD_INFO(C, H, 37, Result, SetSessionTicket, (const ams::sf::InBuffer &session_ticket), (session_ticket), hos::Version_20_0_0) \
+    RUNX_PASSTHROUGH_METHODS_CONNECTION(C, H)
 
 AMS_SF_DEFINE_INTERFACE(ams::ssl::sf, ISslConnection, AMS_INTERFACE_ISSLCONNECTION_INFO, 0xA9B8D9AA)
 
@@ -120,6 +122,9 @@ namespace ams::ssl::sf::impl {
             Result GetIoTimeout(ams::sf::Out<u32> timeout);
             Result GetSessionTicket(const ams::sf::OutBuffer &session_ticket, ams::sf::Out<u32> out_session_ticket_size);
             Result SetSessionTicket(const ams::sf::InBuffer &session_ticket);
+
+            /* Команды без обработчика в модуле. */
+            RUNX_PASSTHROUGH_DECLARATIONS_CONNECTION
 
         private:
             /* Идентификатор (Title ID) процесса, которому принадлежит соединение. */

@@ -619,6 +619,15 @@ void TraceCommand(u64 program_id, const char *object, const char *command) {
             static_cast<unsigned long>(program_id), object, command);
 }
 
+Result TracePassthrough(u64 program_id, const char *object, u32 command) {
+    if (g_log_commands.load(std::memory_order_relaxed)) {
+        LogLine("Процесс %016lx, %s: команда %u передана службе без обработки",
+                static_cast<unsigned long>(program_id), object, static_cast<unsigned>(command));
+    }
+
+    R_RETURN(sm::mitm::ResultShouldForwardToSession());
+}
+
 void LogMitmDecision(const char *service_name, u64 program_id, bool should_mitm) {
     /* Отказ системному процессу не пишется: при загрузке консоли таких решений сотни, и они заполнили бы лог.
        Пишутся положительные решения и все решения по играм. В подробном режиме пишётся каждое решение. */
