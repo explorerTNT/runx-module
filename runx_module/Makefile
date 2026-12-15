@@ -3,6 +3,29 @@
 #---------------------------------------------------------------------------------
 THIS_MAKEFILE := $(abspath $(lastword $(MAKEFILE_LIST)))
 CURRENT_DIRECTORY := $(abspath $(dir $(THIS_MAKEFILE)))
+#---------------------------------------------------------------------------------
+# Сертификат устройства для подмены при стёртом PRODINFO. Ключ генерируется при сборке из случайных
+# чисел и в репозиторий не попадает. Генерация идёт до подключения общих правил: те перечисляют
+# исходники в момент чтения этого файла.
+#---------------------------------------------------------------------------------
+DEVICE_CERT_CPP := $(CURDIR)/source/generated/runx_device_cert_data.cpp
+
+# Проверка через shell, а не через wildcard: make кеширует список каталогов и не видит файл,
+# созданный при чтении этого же файла. Блок работает только в первом проходе: этот Makefile
+# перезапускает сам себя из каталога сборки, где CURDIR указывает уже не на исходники.
+ifneq ($(__RECURSIVE__),1)
+ifeq ($(filter clean,$(MAKECMDGOALS)),)
+DEVICE_CERT_CHECK := $(shell test -s $(DEVICE_CERT_CPP) && echo ok)
+ifeq ($(DEVICE_CERT_CHECK),)
+$(shell bash $(CURDIR)/../tools/gen-device-cert.sh $(CURDIR))
+DEVICE_CERT_CHECK := $(shell test -s $(DEVICE_CERT_CPP) && echo ok)
+endif
+ifeq ($(DEVICE_CERT_CHECK),)
+$(error Не удалось сгенерировать сертификат устройства: нужны программы openssl и xxd и сценарий tools/gen-device-cert.sh)
+endif
+endif
+endif
+
 include $(dir $(abspath $(lastword $(MAKEFILE_LIST))))/../Atmosphere-libs/config/templates/stratosphere.mk
 
 export RUNX_MODULE_GIT_BRANCH   := $(shell git symbolic-ref --short HEAD)
@@ -100,7 +123,7 @@ $(ATMOSPHERE_OUT_DIR) $(ATMOSPHERE_BUILD_DIR):
 #---------------------------------------------------------------------------------
 clean:
 	@echo clean ...
-	@rm -fr $(ATMOSPHERE_OUT_DIR) $(ATMOSPHERE_BUILD_DIR)
+	@rm -fr $(ATMOSPHERE_OUT_DIR) $(ATMOSPHERE_BUILD_DIR) $(CURDIR)/source/generated $(CURDIR)/data
 
 
 #---------------------------------------------------------------------------------

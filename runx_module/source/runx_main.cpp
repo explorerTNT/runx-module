@@ -16,6 +16,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include "runx_activate_delay.hpp"
+#include "runx_device_cert.hpp"
 #include "runx_host_rules.hpp"
 #include "runx_lease_file.hpp"
 #include "runx_limits_diag.hpp"
@@ -581,6 +582,11 @@ void Main() {
 
     /* Обслуживание запускается только после регистрации перехвата, как в network_mitm: регистрация
        присоединяет сервер к объекту ожидания напрямую и рассчитана на то, что цикл ещё не работает. */
+
+    runx::device_cert::SetFallbackEnabled(HasConfigFlag("device-cert-fallback.flag"));
+    if (runx::device_cert::IsFallbackEnabled()) {
+        runx::LogLine("Флаг device-cert-fallback.flag: пустой сертификат устройства заменяется сгенерированным при сборке");
+    }
 
     /* Регистрируем перехват. При неудаче модуль записывает причину и завершается без аварийного отчёта:
        чаще всего перехват уже занят другим модулем. */

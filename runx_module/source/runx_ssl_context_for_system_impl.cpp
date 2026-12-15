@@ -1,4 +1,6 @@
 #include "runx_ssl_context_for_system_impl.hpp"
+#include "runx_device_cert.hpp"
+#include "runx_log.hpp"
 #include "shim/ssl_shim.h"
 #include <stratosphere.hpp>
 
@@ -51,7 +53,21 @@ Result SslContextForSystemImpl::ImportServerPki(const ams::ssl::sf::CertificateF
 }
 
 Result SslContextForSystemImpl::ImportClientPki(const ams::sf::InBuffer &certificate, const ams::sf::InBuffer &ascii_password, ams::sf::Out<u64> certificate_id) {
-    R_TRY(sslContextForSystemImportClientPki_sfMitm(m_forward_service.get(), certificate.GetPointer(), certificate.GetSize(), ascii_password.GetPointer(), ascii_password.GetSize(), certificate_id.GetPointer()));
+    /* При стёртом PRODINFO сертификат устройства приходит пустым или служба его отклоняет. По флагу
+       device-cert-fallback.flag он заменяется сгенерированным при сборке: сервер RunX его не проверяет. */
+    if (ams::runx::device_cert::ShouldSubstituteBlank(certificate.GetPointer(), certificate.GetSize())) {
+        ams::runx::LogLine("Процесс %016lX, сертификат устройства пуст: подставлен сгенерированный",
+                           static_cast<unsigned long>(m_client_info.program_id.value));
+    } else {
+        const Result import_result = sslContextForSystemImportClientPki_sfMitm(m_forward_service.get(), certificate.GetPointer(), certificate.GetSize(), ascii_password.GetPointer(), ascii_password.GetSize(), certificate_id.GetPointer());
+        if (R_SUCCEEDED(import_result) || !ams::runx::device_cert::IsFallbackEnabled()) {
+            return import_result;
+        }
+        ams::runx::LogLine("Процесс %016lX, служба отклонила сертификат устройства (ошибка %u-%u): подставлен сгенерированный",
+                           static_cast<unsigned long>(m_client_info.program_id.value),
+                           static_cast<unsigned>(import_result.GetModule()), static_cast<unsigned>(import_result.GetDescription()));
+    }
+    R_TRY(sslContextForSystemImportClientPki_sfMitm(m_forward_service.get(), ams::runx::device_cert::Certificate(), ams::runx::device_cert::CertificateSize(), ams::runx::device_cert::Password, ams::runx::device_cert::PasswordSize, certificate_id.GetPointer()));
 
     R_SUCCEED();
 }

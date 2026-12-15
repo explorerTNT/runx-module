@@ -46,6 +46,10 @@
 *.nsp
 *.kip
 
+# Сертификат устройства: генерируется при сборке, ключ в репозиторий не попадает
+runx_module/source/generated/
+runx_module/data/
+
 # Результаты сборки программы проверки
 runx_probe/build/
 *.nro
