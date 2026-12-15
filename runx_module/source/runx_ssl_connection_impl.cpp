@@ -27,6 +27,27 @@ constexpr size_t HostNameBufferSizeMax = 0x100;
 
 }
 
+/* Трассировка команд включается файлом log-commands.flag. Пока она выключена, макрос сводится к одной проверке флага. */
+#define RUNX_TRACE(COMMAND) ams::runx::TraceCommand(this->GetProgramId(), "соединение", COMMAND)
+
+void SslConnectionImpl::TraceHandshakeCommand(const char *command) {
+    /* В неблокирующем режиме клиент вызывает рукопожатие многократно, пока оно не завершится. */
+    if (m_handshake_command_logged) {
+        return;
+    }
+    m_handshake_command_logged = true;
+    RUNX_TRACE(command);
+}
+
+void SslConnectionImpl::TraceDataCommand(const char *command) {
+    /* Передача данных и ожидание готовности идут на каждом пакете. */
+    if (m_data_command_logged) {
+        return;
+    }
+    m_data_command_logged = true;
+    RUNX_TRACE(command);
+}
+
 Result SslConnectionImpl::EnsureNotBlocked() {
     /* После блокировки запросы соединения службе не передаются. Исключение сделано только для чтения дескриптора сокета. */
     R_UNLESS(m_host_decision != ams::runx::HostNameDecision::Blocked, ams::runx::ResultHostNameBlocked());
@@ -34,6 +55,7 @@ Result SslConnectionImpl::EnsureNotBlocked() {
 }
 
 Result SslConnectionImpl::SetSocketDescriptor(u32 input_socket_fd, ams::sf::Out<u32> output_socket_fd) {
+    RUNX_TRACE("SetSocketDescriptor");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionSetSocketDescriptor_sfMitm(m_forward_service.get(), input_socket_fd, output_socket_fd.GetPointer()));
 
@@ -110,6 +132,7 @@ Result SslConnectionImpl::SetHostName(const ams::sf::InBuffer &hostname) {
 }
 
 Result SslConnectionImpl::SetVerifyOption(const ams::ssl::sf::VerifyOption &option) {
+    RUNX_TRACE("SetVerifyOption");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionSetVerifyOption_sfMitm(m_forward_service.get(), static_cast<u32>(option)));
 
@@ -117,6 +140,7 @@ Result SslConnectionImpl::SetVerifyOption(const ams::ssl::sf::VerifyOption &opti
 }
 
 Result SslConnectionImpl::SetIoMode(const ams::ssl::sf::IoMode &mode) {
+    RUNX_TRACE("SetIoMode");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionSetIoMode_sfMitm(m_forward_service.get(), static_cast<u32>(mode)));
 
@@ -124,6 +148,7 @@ Result SslConnectionImpl::SetIoMode(const ams::ssl::sf::IoMode &mode) {
 }
 
 Result SslConnectionImpl::GetSocketDescriptor(ams::sf::Out<u32> socket_fd) {
+    RUNX_TRACE("GetSocketDescriptor");
     /* Чтение дескриптора работает и для заблокированного соединения: клиент должен иметь возможность закрыть сокет. */
     R_TRY(sslConnectionGetSocketDescriptor_sfMitm(m_forward_service.get(), socket_fd.GetPointer()));
 
@@ -131,6 +156,7 @@ Result SslConnectionImpl::GetSocketDescriptor(ams::sf::Out<u32> socket_fd) {
 }
 
 Result SslConnectionImpl::GetHostName(ams::sf::Out<u32> hostname_length, const ams::sf::OutBuffer &hostname) {
+    RUNX_TRACE("GetHostName");
     R_TRY(this->EnsureNotBlocked());
 
     /* Имя отвечает настоящая служба, поэтому клиент получает именно то имя, которое в ней установлено, в том числе заменённое. */
@@ -140,6 +166,7 @@ Result SslConnectionImpl::GetHostName(ams::sf::Out<u32> hostname_length, const a
 }
 
 Result SslConnectionImpl::GetVerifyOption(ams::sf::Out<ams::ssl::sf::VerifyOption> option) {
+    RUNX_TRACE("GetVerifyOption");
     R_TRY(this->EnsureNotBlocked());
 
     ams::ssl::sf::VerifyOption returned_value;
@@ -151,6 +178,7 @@ Result SslConnectionImpl::GetVerifyOption(ams::sf::Out<ams::ssl::sf::VerifyOptio
 }
 
 Result SslConnectionImpl::GetIoMode(ams::sf::Out<ams::ssl::sf::IoMode> mode) {
+    RUNX_TRACE("GetIoMode");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionGetIoMode_sfMitm(m_forward_service.get(), reinterpret_cast<u32 *>(mode.GetPointer())));
 
@@ -177,6 +205,7 @@ void SslConnectionImpl::LogHandshakeResult(const char *command, Result result) {
 }
 
 Result SslConnectionImpl::DoHandshake() {
+    this->TraceHandshakeCommand("DoHandshake");
     R_TRY(this->EnsureNotBlocked());
 
     const Result result = sslConnectionDoHandshake_sfMitm(m_forward_service.get());
@@ -186,6 +215,7 @@ Result SslConnectionImpl::DoHandshake() {
 }
 
 Result SslConnectionImpl::DoHandshakeGetServerCert(ams::sf::Out<u32> buffer_size, ams::sf::Out<u32> certificates_count, const ams::sf::OutBuffer &server_cert_buffer) {
+    this->TraceHandshakeCommand("DoHandshakeGetServerCert");
     R_TRY(this->EnsureNotBlocked());
 
     const Result result = sslConnectionDoHandshakeGetServerCert_sfMitm(m_forward_service.get(), buffer_size.GetPointer(), certificates_count.GetPointer(), server_cert_buffer.GetPointer(), server_cert_buffer.GetSize());
@@ -195,6 +225,7 @@ Result SslConnectionImpl::DoHandshakeGetServerCert(ams::sf::Out<u32> buffer_size
 }
 
 Result SslConnectionImpl::Read(ams::sf::Out<u32> read_count, const ams::sf::OutBuffer &buffer) {
+    this->TraceDataCommand("Read");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionRead_sfMitm(m_forward_service.get(), read_count.GetPointer(), buffer.GetPointer(), buffer.GetSize()));
 
@@ -202,6 +233,7 @@ Result SslConnectionImpl::Read(ams::sf::Out<u32> read_count, const ams::sf::OutB
 }
 
 Result SslConnectionImpl::Write(const ams::sf::InBuffer &buffer, ams::sf::Out<u32> write_count) {
+    this->TraceDataCommand("Write");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionWrite_sfMitm(m_forward_service.get(), buffer.GetPointer(), buffer.GetSize(), write_count.GetPointer()));
 
@@ -209,6 +241,7 @@ Result SslConnectionImpl::Write(const ams::sf::InBuffer &buffer, ams::sf::Out<u3
 }
 
 Result SslConnectionImpl::Pending(ams::sf::Out<u32> pending_count) {
+    this->TraceDataCommand("Pending");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionPending_sfMitm(m_forward_service.get(), pending_count.GetPointer()));
 
@@ -216,6 +249,7 @@ Result SslConnectionImpl::Pending(ams::sf::Out<u32> pending_count) {
 }
 
 Result SslConnectionImpl::Peek(ams::sf::Out<u32> peek_count, const ams::sf::OutBuffer &buffer) {
+    this->TraceDataCommand("Peek");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionPeek_sfMitm(m_forward_service.get(), peek_count.GetPointer(), buffer.GetPointer(), buffer.GetSize()));
 
@@ -223,6 +257,7 @@ Result SslConnectionImpl::Peek(ams::sf::Out<u32> peek_count, const ams::sf::OutB
 }
 
 Result SslConnectionImpl::Poll(const ams::ssl::sf::PollEvent &poll_event, u32 timeout, ams::sf::Out<ams::ssl::sf::PollEvent> out_poll_event) {
+    this->TraceDataCommand("Poll");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionPoll_sfMitm(m_forward_service.get(), static_cast<u32>(poll_event), timeout, reinterpret_cast<u32 *>(out_poll_event.GetPointer())));
 
@@ -230,6 +265,7 @@ Result SslConnectionImpl::Poll(const ams::ssl::sf::PollEvent &poll_event, u32 ti
 }
 
 Result SslConnectionImpl::GetVerifyCertError() {
+    RUNX_TRACE("GetVerifyCertError");
     R_TRY(this->EnsureNotBlocked());
 
     /* Служба возвращает результат проверки сертификата после рукопожатия. */
@@ -242,6 +278,7 @@ Result SslConnectionImpl::GetVerifyCertError() {
 }
 
 Result SslConnectionImpl::GetNeededServerCertBufferSize(ams::sf::Out<u32> needed_buffer_size) {
+    RUNX_TRACE("GetNeededServerCertBufferSize");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionGetNeededServerCertBufferSize_sfMitm(m_forward_service.get(), needed_buffer_size.GetPointer()));
 
@@ -249,6 +286,7 @@ Result SslConnectionImpl::GetNeededServerCertBufferSize(ams::sf::Out<u32> needed
 }
 
 Result SslConnectionImpl::SetSessionCacheMode(const ams::ssl::sf::SessionCacheMode &mode) {
+    RUNX_TRACE("SetSessionCacheMode");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionSetSessionCacheMode_sfMitm(m_forward_service.get(), static_cast<u32>(mode)));
 
@@ -256,6 +294,7 @@ Result SslConnectionImpl::SetSessionCacheMode(const ams::ssl::sf::SessionCacheMo
 }
 
 Result SslConnectionImpl::GetSessionCacheMode(ams::sf::Out<ams::ssl::sf::SessionCacheMode> mode) {
+    RUNX_TRACE("GetSessionCacheMode");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionGetSessionCacheMode_sfMitm(m_forward_service.get(), reinterpret_cast<u32 *>(mode.GetPointer())));
 
@@ -263,6 +302,7 @@ Result SslConnectionImpl::GetSessionCacheMode(ams::sf::Out<ams::ssl::sf::Session
 }
 
 Result SslConnectionImpl::FlushSessionCache() {
+    RUNX_TRACE("FlushSessionCache");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionFlushSessionCache_sfMitm(m_forward_service.get()));
 
@@ -270,6 +310,7 @@ Result SslConnectionImpl::FlushSessionCache() {
 }
 
 Result SslConnectionImpl::SetRenegotiationMode(const ams::ssl::sf::RenegotiationMode &mode) {
+    RUNX_TRACE("SetRenegotiationMode");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionSetRenegotiationMode_sfMitm(m_forward_service.get(), static_cast<u32>(mode)));
 
@@ -277,6 +318,7 @@ Result SslConnectionImpl::SetRenegotiationMode(const ams::ssl::sf::Renegotiation
 }
 
 Result SslConnectionImpl::GetRenegotiationMode(ams::sf::Out<ams::ssl::sf::RenegotiationMode> mode) {
+    RUNX_TRACE("GetRenegotiationMode");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionGetRenegotiationMode_sfMitm(m_forward_service.get(), reinterpret_cast<u32 *>(mode.GetPointer())));
 
@@ -284,6 +326,7 @@ Result SslConnectionImpl::GetRenegotiationMode(ams::sf::Out<ams::ssl::sf::Renego
 }
 
 Result SslConnectionImpl::SetOption(bool value, const ams::ssl::sf::OptionType &option) {
+    RUNX_TRACE("SetOption");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionSetOption_sfMitm(m_forward_service.get(), value, static_cast<u32>(option)));
 
@@ -291,6 +334,7 @@ Result SslConnectionImpl::SetOption(bool value, const ams::ssl::sf::OptionType &
 }
 
 Result SslConnectionImpl::GetOption(const ams::ssl::sf::OptionType &value, ams::sf::Out<bool> option) {
+    RUNX_TRACE("GetOption");
     R_TRY(this->EnsureNotBlocked());
 
     bool returned_value;
@@ -302,6 +346,7 @@ Result SslConnectionImpl::GetOption(const ams::ssl::sf::OptionType &value, ams::
 }
 
 Result SslConnectionImpl::GetVerifyCertErrors(ams::sf::Out<u32> unk0, ams::sf::Out<u32> unk1, const ams::sf::OutBuffer &unk2) {
+    RUNX_TRACE("GetVerifyCertErrors");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionGetVerifyCertErrors_sfMitm(m_forward_service.get(), unk0.GetPointer(), unk1.GetPointer(), unk2.GetPointer(), unk2.GetSize()));
 
@@ -309,6 +354,7 @@ Result SslConnectionImpl::GetVerifyCertErrors(ams::sf::Out<u32> unk0, ams::sf::O
 }
 
 Result SslConnectionImpl::GetCipherInfo(u32 unk0, const ams::sf::OutBuffer &cipher_info) {
+    RUNX_TRACE("GetCipherInfo");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionGetCipherInfo_sfMitm(m_forward_service.get(), unk0, cipher_info.GetPointer(), cipher_info.GetSize()));
 
@@ -316,6 +362,7 @@ Result SslConnectionImpl::GetCipherInfo(u32 unk0, const ams::sf::OutBuffer &ciph
 }
 
 Result SslConnectionImpl::SetNextAlpnProto(const ams::sf::InBuffer &alpn_proto) {
+    RUNX_TRACE("SetNextAlpnProto");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionSetNextAlpnProto_sfMitm(m_forward_service.get(), alpn_proto.GetPointer(), alpn_proto.GetSize()));
 
@@ -323,6 +370,7 @@ Result SslConnectionImpl::SetNextAlpnProto(const ams::sf::InBuffer &alpn_proto) 
 }
 
 Result SslConnectionImpl::GetNextAlpnProto(ams::sf::Out<ams::ssl::sf::AlpnProtoState> state, ams::sf::Out<u32> alpn_proto_out_size, const ams::sf::OutBuffer &alpn_proto) {
+    RUNX_TRACE("GetNextAlpnProto");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionGetNextAlpnProto_sfMitm(m_forward_service.get(), reinterpret_cast<u32 *>(state.GetPointer()), alpn_proto_out_size.GetPointer(), alpn_proto.GetPointer(), alpn_proto.GetSize()));
 
@@ -330,6 +378,7 @@ Result SslConnectionImpl::GetNextAlpnProto(ams::sf::Out<ams::ssl::sf::AlpnProtoS
 }
 
 Result SslConnectionImpl::SetDtlsSocketDescriptor(u32 sock_fd, const ams::sf::InBuffer &sock_addr, ams::sf::Out<u32> out_sock_fd) {
+    RUNX_TRACE("SetDtlsSocketDescriptor");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionSetDtlsSocketDescriptor_sfMitm(m_forward_service.get(), sock_fd, sock_addr.GetPointer(), sock_addr.GetSize(), out_sock_fd.GetPointer()));
 
@@ -337,6 +386,7 @@ Result SslConnectionImpl::SetDtlsSocketDescriptor(u32 sock_fd, const ams::sf::In
 }
 
 Result SslConnectionImpl::GetDtlsHandshakeTimeout(const ams::sf::OutBuffer &timespan) {
+    RUNX_TRACE("GetDtlsHandshakeTimeout");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionGetDtlsHandshakeTimeout_sfMitm(m_forward_service.get(), timespan.GetPointer(), timespan.GetSize()));
 
@@ -344,11 +394,13 @@ Result SslConnectionImpl::GetDtlsHandshakeTimeout(const ams::sf::OutBuffer &time
 }
 
 Result SslConnectionImpl::SetPrivateOption(const ams::ssl::sf::OptionType &option, u32 value) {
+    RUNX_TRACE("SetPrivateOption");
     R_TRY(this->EnsureNotBlocked());
     R_RETURN(sslConnectionSetPrivateOption_sfMitm(m_forward_service.get(), value, static_cast<u32>(option)));
 }
 
 Result SslConnectionImpl::SetSrtpCiphers(const ams::sf::InBuffer &ciphers) {
+    RUNX_TRACE("SetSrtpCiphers");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionSetSrtpCiphers_sfMitm(m_forward_service.get(), ciphers.GetPointer(), ciphers.GetSize()));
 
@@ -356,6 +408,7 @@ Result SslConnectionImpl::SetSrtpCiphers(const ams::sf::InBuffer &ciphers) {
 }
 
 Result SslConnectionImpl::GetSrtpCipher(ams::sf::Out<u16> cipher) {
+    RUNX_TRACE("GetSrtpCipher");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionGetSrtpCipher_sfMitm(m_forward_service.get(), cipher.GetPointer()));
 
@@ -363,6 +416,7 @@ Result SslConnectionImpl::GetSrtpCipher(ams::sf::Out<u16> cipher) {
 }
 
 Result SslConnectionImpl::ExportKeyingMaterial(const ams::sf::InBuffer &label, const ams::sf::InBuffer &context, const ams::sf::OutBuffer &material) {
+    RUNX_TRACE("ExportKeyingMaterial");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionExportKeyingMaterial_sfMitm(m_forward_service.get(), label.GetPointer(), label.GetSize(), context.GetPointer(), context.GetSize(), material.GetPointer(), material.GetSize()));
 
@@ -370,6 +424,7 @@ Result SslConnectionImpl::ExportKeyingMaterial(const ams::sf::InBuffer &label, c
 }
 
 Result SslConnectionImpl::SetIoTimeout(u32 timeout) {
+    RUNX_TRACE("SetIoTimeout");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionSetIoTimeout_sfMitm(m_forward_service.get(), timeout));
 
@@ -377,6 +432,7 @@ Result SslConnectionImpl::SetIoTimeout(u32 timeout) {
 }
 
 Result SslConnectionImpl::GetIoTimeout(ams::sf::Out<u32> timeout) {
+    RUNX_TRACE("GetIoTimeout");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionGetIoTimeout_sfMitm(m_forward_service.get(), timeout.GetPointer()));
 
@@ -384,6 +440,7 @@ Result SslConnectionImpl::GetIoTimeout(ams::sf::Out<u32> timeout) {
 }
 
 Result SslConnectionImpl::GetSessionTicket(const ams::sf::OutBuffer &session_ticket, ams::sf::Out<u32> out_session_ticket_size) {
+    RUNX_TRACE("GetSessionTicket");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionGetSessionTicket_sfMitm(m_forward_service.get(), session_ticket.GetPointer(), session_ticket.GetSize(), out_session_ticket_size.GetPointer()));
 
@@ -391,6 +448,7 @@ Result SslConnectionImpl::GetSessionTicket(const ams::sf::OutBuffer &session_tic
 }
 
 Result SslConnectionImpl::SetSessionTicket(const ams::sf::InBuffer &session_ticket) {
+    RUNX_TRACE("SetSessionTicket");
     R_TRY(this->EnsureNotBlocked());
     R_TRY(sslConnectionSetSessionTicket_sfMitm(m_forward_service.get(), session_ticket.GetPointer(), session_ticket.GetSize()));
 

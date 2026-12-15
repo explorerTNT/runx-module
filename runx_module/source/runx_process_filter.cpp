@@ -157,22 +157,29 @@ void ProcessFilter::Load() {
             static_cast<unsigned>(m_program_id_count), m_allow_applications ? "перехватываются" : "не перехватываются");
 }
 
-/* Подробный режим включается файлом log-all-queries.flag рядом с остальной конфигурацией. */
+/* Диагностические файлы читаются рядом с остальной конфигурацией. Подробный режим включается файлом
+   log-all-queries.flag, трассировка команд файла log-commands.flag. */
 void ProcessFilter::LoadLogMode() {
     char path[0x80];
     util::SNPrintf(path, sizeof(path), "%s:/atmosphere/config/runx-module/log-all-queries.flag", ams::fs::impl::SdCardFileSystemMountName);
 
     fs::FileHandle handle;
-    const Result result = fs::OpenFile(std::addressof(handle), path, fs::OpenMode_Read);
-    if (R_FAILED(result)) {
-        return;
+    Result result = fs::OpenFile(std::addressof(handle), path, fs::OpenMode_Read);
+    if (R_SUCCEEDED(result)) {
+        fs::CloseFile(handle);
+        m_log_all_queries = true;
+
+        SetLogAllMitmDecisions(true);
+        LogLine("Подробный режим: в лог пишется каждый вопрос диспетчера служб");
     }
 
-    fs::CloseFile(handle);
-    m_log_all_queries = true;
-
-    SetLogAllMitmDecisions(true);
-    LogLine("Подробный режим: в лог пишется каждый вопрос диспетчера служб");
+    util::SNPrintf(path, sizeof(path), "%s:/atmosphere/config/runx-module/log-commands.flag", ams::fs::impl::SdCardFileSystemMountName);
+    result = fs::OpenFile(std::addressof(handle), path, fs::OpenMode_Read);
+    if (R_SUCCEEDED(result)) {
+        fs::CloseFile(handle);
+        SetLogCommands(true);
+        LogLine("Трассировка команд: в лог пишется каждая команда клиента объектам модуля");
+    }
 }
 
 bool ProcessFilter::ShouldMitm(ncm::ProgramId program_id) const {

@@ -40,10 +40,12 @@ constexpr size_t LogTargetFileLengthMax = 0x200;
 
 constexpr size_t FailureReasonLengthMax = 192;
 
-/* Попытки работы с сетью повторяются не чаще, чем раз в две секунды, и не дольше минуты с первой неудачи:
-   при старте модуля сеть может быть ещё не готова. Успешная отправка начинает отсчёт заново. */
-constexpr TimeSpan RetryInterval = TimeSpan::FromSeconds(2);
-constexpr TimeSpan GiveUpAfter   = TimeSpan::FromSeconds(60);
+/* Попытки работы с сетью повторяются не чаще, чем раз в две секунды: при старте модуля сеть может быть ещё
+   не готова. Если неудачи идут минуту, попытки продолжаются реже, но не прекращаются: сеть может вернуться,
+   а включить вывод повторно без перезагрузки консоли нельзя. Успешная отправка начинает отсчёт заново. */
+constexpr TimeSpan RetryInterval     = TimeSpan::FromSeconds(2);
+constexpr TimeSpan LongFailureAfter  = TimeSpan::FromSeconds(60);
+constexpr TimeSpan SlowRetryInterval = TimeSpan::FromSeconds(5);
 
 /* Параметры службы bsd взяты из лёгкой конфигурации системных модулей Atmosphère: она рассчитана на немногие
    сокеты и проверена в системных модулях. Число сеансов службы bsd: модулю хватает двух. */
@@ -69,6 +71,7 @@ struct SenderState {
     bool enabled = false;
     bool bsd_initialized = false;
     bool failing = false; /* Идёт серия неудач без единого успеха, с failing_since. */
+    bool long_failure_reported = false; /* О начале долгой серии неудач уже написано в лог. */
     int socket = -1;
     TimeSpan failing_since{0};
     TimeSpan retry_at{0};
@@ -81,8 +84,8 @@ constinit SenderState g_state{};
 
 SendResult NoteFailure(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
-/* Запоминает неудачу: следующая попытка не раньше чем через RetryInterval. Если неудачи идут уже GiveUpAfter,
-   вывод по UDP выключается, а причина остаётся в состоянии: её пишет в лог поток журнала. */
+/* Запоминает неудачу: следующая попытка не раньше чем через RetryInterval. Когда неудачи идут уже минуту,
+   попытки идут реже, а поток журнала один раз за серию пишет в лог причину. Вывод по UDP не выключается. */
 SendResult NoteFailure(const char *format, ...) {
     std::va_list vl;
     va_start(vl, format);
@@ -91,16 +94,19 @@ SendResult NoteFailure(const char *format, ...) {
 
     const TimeSpan now = os::GetSystemTick().ToTimeSpan();
     if (!g_state.failing) {
-        g_state.failing      = true;
-        g_state.failing_since = now;
+        g_state.failing               = true;
+        g_state.failing_since         = now;
+        g_state.long_failure_reported = false;
     }
 
-    if (now - g_state.failing_since >= GiveUpAfter) {
-        g_state.enabled = false;
+    const bool long_failure = now - g_state.failing_since >= LongFailureAfter;
+    if (long_failure && !g_state.long_failure_reported) {
+        g_state.long_failure_reported = true;
+        g_state.retry_at              = now + SlowRetryInterval;
         return SendResult::Failed;
     }
 
-    g_state.retry_at = now + RetryInterval;
+    g_state.retry_at = now + (long_failure ? SlowRetryInterval : RetryInterval);
     return SendResult::NotReady;
 }
 

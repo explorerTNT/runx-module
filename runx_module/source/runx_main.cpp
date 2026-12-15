@@ -179,6 +179,20 @@ Result ServerManager::OnNeedsToAccept(int port_index, Server *server) {
                                    std::addressof(client_info));
     runx::LogLine("Сеанс перехвата службы %s подтверждён", service_name);
 
+    /* Размер буфера настоящей службы: буфер сеанса модуля обязан быть не меньше него, а память модуля входит
+       в общий лимит системы. Строка нужна, чтобы выбрать наименьший допустимый размер. Опрос не меняет состояние
+       службы: это то же обращение, которое клиентские библиотеки делают при подключении. */
+    {
+        u16 pointer_buffer_size = 0;
+        const Result query_result(::cmifQueryPointerBufferSize(forward_service->session, std::addressof(pointer_buffer_size)));
+        if (R_SUCCEEDED(query_result)) {
+            runx::LogLine("Буфер настоящей службы %s: %u байт", service_name, static_cast<unsigned>(pointer_buffer_size));
+        } else {
+            runx::LogLine("Не удалось узнать размер буфера настоящей службы %s: ошибка %u-%u", service_name,
+                          static_cast<unsigned>(query_result.GetModule()), static_cast<unsigned>(query_result.GetDescription()));
+        }
+    }
+
     switch (port_index) {
     case PortIndex_SslMitm:
         runx::LogLine("Процесс %016lx подключился к службе ssl", static_cast<unsigned long>(client_info.program_id.value));

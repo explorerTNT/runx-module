@@ -47,6 +47,11 @@ namespace ams::runx {
     /* Подробный режим: LogMitmDecision пишет каждое решение, включая отказы системным процессам. */
     void SetLogAllMitmDecisions(bool enabled);
 
+    /* Трассировка команд: TraceCommand пишет название каждой команды, которую клиент подаёт объектам модуля.
+       Включается диагностическим файлом log-commands.flag. */
+    void SetLogCommands(bool enabled);
+    void TraceCommand(u64 program_id, const char *object, const char *command);
+
     /* Дописывает строку вида "Процесс <идентификатор>, имя <имя>: <пояснение>". */
     void LogConnectionLine(u64 program_id, const char *host, const char *format, ...) __attribute__((format(printf, 3, 4)));
 

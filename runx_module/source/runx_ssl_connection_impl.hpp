@@ -75,6 +75,9 @@ namespace ams::ssl::sf::impl {
             /* Исходное имя в виде, пригодном для записи в лог. */
             char m_original_host[ams::runx::ConfigLineLengthMax + 1]{};
             bool m_handshake_logged = false;
+            /* Трассировка многократных команд: рукопожатие и передача данных пишутся в лог по одному разу. */
+            bool m_handshake_command_logged = false;
+            bool m_data_command_logged = false;
         public:
             SslConnectionImpl(std::unique_ptr<::Service> &&s, const sm::MitmProcessInfo &c) : m_forward_service(std::move(s)), m_client_info(c) { /* ... */ }
             ~SslConnectionImpl() { serviceClose(m_forward_service.get()); }
@@ -127,6 +130,10 @@ namespace ams::ssl::sf::impl {
 
             /* Записывает итог рукопожатия для соединений с заменой. */
             void LogHandshakeResult(const char *command, Result result);
+
+            /* Трассировка команд, которые клиент подаёт многократно. */
+            void TraceHandshakeCommand(const char *command);
+            void TraceDataCommand(const char *command);
     };
 
     static_assert(ams::ssl::sf::IsISslConnection<ams::ssl::sf::impl::SslConnectionImpl>);

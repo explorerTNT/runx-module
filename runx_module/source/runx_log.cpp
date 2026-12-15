@@ -35,12 +35,14 @@ constexpr size_t LogNoteLengthMax = 640;
 
 /* Файл лога на карте памяти. Записи дописываются в конец, при превышении размера файл переименовывается.
    Пока работает поток журнала, с файлом работает только он, поэтому блокировка не нужна: остальные потоки
-   пишут только в буфер в памяти. Main закрывает файл после того, как поток журнала остановился. */
+   пишут только в буфер в памяти.
+   Файл открывается только на время записи и сразу закрывается. Файловая система консоли не даёт открыть
+   на чтение файл, который другой процесс держит открытым: пока файл был открыт всё время работы, FTP-сервер
+   не мог отдать лог, и прочитать его удавалось только после перезагрузки. */
 class LogFile {
     private:
-        fs::FileHandle m_handle{};
         s64 m_offset = 0;
-        bool m_is_open = false;
+        bool m_is_enabled = false;
         char m_path[LogPathLengthMax]{};
         char m_rotated_path[LogPathLengthMax]{};
     public:
@@ -61,74 +63,81 @@ class LogFile {
 
             R_TRY(this->Reopen());
 
+            m_is_enabled = true;
+
             /* Записи нового запуска отделяются от предыдущих пустой строкой. Если их записать не удалось,
-               первая же запись потока журнала завершится ошибкой и выключит файловый лог. */
+               файловый лог выключается этой же записью. */
             if (m_offset > 0) {
-                const Result separator_result = this->Write("\n", 1);
-                AMS_UNUSED(separator_result);
+                AMS_UNUSED(this->Write("\n", 1));
             }
 
             R_SUCCEED();
         }
 
-        void Close() {
-            this->CloseFile();
+        /* Выключает файловый лог: остаток буфера уходит только в системный канал отладки и по UDP. */
+        void Disable() {
+            m_is_enabled = false;
         }
 
-        bool IsOpen() const {
-            return m_is_open;
+        bool IsEnabled() const {
+            return m_is_enabled;
         }
 
         /* Дописывает данные одним обращением к файлу. Вызывается только потоком журнала. */
         Result Write(const void *data, size_t size) {
-            if (!m_is_open) {
+            if (!m_is_enabled) {
                 R_SUCCEED();
             }
 
-            R_RETURN(this->WriteData(data, size));
+            const Result result = this->WriteData(data, size);
+            if (R_FAILED(result)) {
+                m_is_enabled = false;
+            }
+            R_RETURN(result);
         }
     private:
-        void CloseFile() {
-            if (m_is_open) {
-                fs::CloseFile(m_handle);
-                m_is_open = false;
-            }
-        }
-
         Result WriteData(const void *data, size_t size) {
             if (m_offset + static_cast<s64>(size) > LogFileSizeMax) {
-                /* Если ротация не удалась, запись продолжается в прежний файл. Если и его открыть не удалось, лог отключается. */
+                /* Если ротация не удалась, запись продолжается в прежний файл. */
                 if (R_FAILED(this->Rotate())) {
                     R_TRY(this->Reopen());
                 }
             }
 
-            R_TRY(fs::WriteFile(m_handle, m_offset, data, size, fs::WriteOption::Flush));
+            R_RETURN(this->WriteToFile(data, size));
+        }
+
+        /* Открывает файл, записывает данные на карту памяти и закрывает файл. */
+        Result WriteToFile(const void *data, size_t size) {
+            fs::FileHandle handle;
+            R_TRY(fs::OpenFile(std::addressof(handle), m_path, fs::OpenMode_All));
+            ON_SCOPE_EXIT { fs::CloseFile(handle); };
+
+            R_TRY(fs::WriteFile(handle, m_offset, data, size, fs::WriteOption::Flush));
             m_offset += static_cast<s64>(size);
 
             R_SUCCEED();
         }
 
-        /* Открывает файл лога, создавая его при необходимости. Запись продолжается с конца файла. */
+        /* Создаёт файл лога, если его ещё нет, и узнаёт его размер. Запись продолжается с конца файла.
+           Файл закрывается до возврата. */
         Result Reopen() {
             const auto create_result = fs::CreateFile(m_path, 0);
             if (R_FAILED(create_result) && !fs::ResultPathAlreadyExists::Includes(create_result)) {
                 R_RETURN(create_result);
             }
 
-            R_TRY(fs::OpenFile(std::addressof(m_handle), m_path, fs::OpenMode_All));
-            ON_SCOPE_EXIT { if (!m_is_open) { fs::CloseFile(m_handle); } };
+            fs::FileHandle handle;
+            R_TRY(fs::OpenFile(std::addressof(handle), m_path, fs::OpenMode_All));
+            ON_SCOPE_EXIT { fs::CloseFile(handle); };
 
-            R_TRY(fs::GetFileSize(std::addressof(m_offset), m_handle));
-            m_is_open = true;
+            R_TRY(fs::GetFileSize(std::addressof(m_offset), handle));
 
             R_SUCCEED();
         }
 
         /* Текущий файл становится резервной копией, записи начинаются в новом файле. */
         Result Rotate() {
-            this->CloseFile();
-
             /* Прежняя резервная копия больше не нужна. */
             const auto delete_result = fs::DeleteFile(m_rotated_path);
             if (R_FAILED(delete_result) && !fs::ResultPathNotFound::Includes(delete_result)) {
@@ -137,10 +146,8 @@ class LogFile {
 
             R_TRY(fs::RenameFile(m_path, m_rotated_path));
             R_TRY(fs::CreateFile(m_path, 0));
-            R_TRY(fs::OpenFile(std::addressof(m_handle), m_path, fs::OpenMode_All));
 
             m_offset = 0;
-            m_is_open = true;
             R_SUCCEED();
         }
 };
@@ -382,8 +389,9 @@ void SendBatchByUdp(const char *data, size_t size) {
             case udp_log::SendResult::NotReady:
                 return;
             case udp_log::SendResult::Failed:
-                /* Причина пишется в лог один раз: вывод по UDP уже выключен. */
-                LogThreadLine("Вывод лога по UDP выключен: неудачи длятся уже 60 секунд. Последняя неудача: %s", udp_log::GetFailureReason());
+                /* Причина пишется в лог один раз за серию неудач. Остаток пакета по UDP не уходит:
+                 * эти строки всё равно попадают в файл. */
+                LogThreadLine("Отправка лога по UDP не удаётся уже 60 секунд. Последняя неудача: %s. Попытки продолжаются раз в 5 секунд", udp_log::GetFailureReason());
                 return;
         }
 
@@ -397,15 +405,15 @@ void OutputBatch(const char *data, size_t size) {
     SendBatchByUdp(data, size);
 
     Result write_result = ResultSuccess();
-    if (g_log_file.IsOpen()) {
+    if (g_log_file.IsEnabled()) {
         write_result = g_log_file.Write(data, size);
         if (R_FAILED(write_result)) {
             /* Файловый лог отключается до конца работы модуля, работа модуля при этом не меняется. */
-            g_log_file.Close();
+            g_log_file.Disable();
         }
     }
 
-    if (g_log_file.IsOpen()) {
+    if (g_log_file.IsEnabled()) {
         return;
     }
 
@@ -473,7 +481,7 @@ void StartLogThread() {
     if (R_FAILED(result)) {
         /* Поток журнала не создался. Работа модуля это не ломает: файл лога закрыт, а строки уходят только
            в системный канал отладки. Накопленное с начала работы выводится сразу. */
-        g_log_file.Close();
+        g_log_file.Disable();
         udp_log::Disable();
         g_log_direct.store(true, std::memory_order_relaxed);
         while (ProcessLogBuffer(true)) {
@@ -570,9 +578,10 @@ void FinalizeLog() {
     /* Дальше сообщения AMS_LOG идут в системный канал отладки, как до запуска журнала. */
     diag::impl::ResetDefaultLogObserver();
 
-    /* Файл закрывается, только если поток журнала больше к нему не обращается. */
+    /* Файл больше не открывается: поток журнала остановлен, а следующие строки уходят только в системный
+       канал отладки. */
     if (stopped) {
-        g_log_file.Close();
+        g_log_file.Disable();
     }
 }
 
@@ -592,6 +601,22 @@ constinit std::atomic<bool> g_log_all_mitm_decisions{false};
 
 void SetLogAllMitmDecisions(bool enabled) {
     g_log_all_mitm_decisions.store(enabled, std::memory_order_relaxed);
+}
+
+constinit std::atomic<bool> g_log_commands{false};
+
+void SetLogCommands(bool enabled) {
+    g_log_commands.store(enabled, std::memory_order_relaxed);
+}
+
+void TraceCommand(u64 program_id, const char *object, const char *command) {
+    /* Трассировка включается файлом log-commands.flag. Без него на пути запроса остаётся одна проверка флага. */
+    if (!g_log_commands.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    LogLine("Процесс %016lx, %s: команда %s",
+            static_cast<unsigned long>(program_id), object, command);
 }
 
 void LogMitmDecision(const char *service_name, u64 program_id, bool should_mitm) {
