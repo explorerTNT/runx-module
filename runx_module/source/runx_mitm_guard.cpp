@@ -74,8 +74,15 @@ std::atomic<bool> g_watchdog_fired{false};
 /* Общая блокировка регистрации перехвата и снятия перехвата сторожем. */
 constinit os::SdkMutex g_registration_mutex;
 
-alignas(os::ThreadStackAlignment) constinit u8 g_watchdog_stack[WatchdogStackSize];
-constinit os::ThreadType g_watchdog_thread;
+/* Столько сторожей может быть запущено за одну работу модуля. Второй запускается после отложенной активации:
+   поток останавливать и создавать заново в той же памяти нельзя, поэтому для него приготовлена своя запись. */
+constexpr size_t WatchdogSlots = 2;
+
+/* Число запущенных сторожей. Меняется только основным потоком, между запуском и остановкой. */
+constinit size_t g_watchdog_count = 0;
+
+alignas(os::ThreadStackAlignment) constinit u8 g_watchdog_stacks[WatchdogSlots][WatchdogStackSize];
+constinit os::ThreadType g_watchdog_threads[WatchdogSlots];
 
 /* Итог снятия перехвата: заполняется снятием и читается строкой сторожа в лог. */
 struct ReleaseReport {
@@ -227,14 +234,20 @@ void LogFutureMitmClearReport(const FutureMitmClearReport &report, bool log_succ
 }
 
 Result StartWatchdog() {
+    if (g_watchdog_count >= WatchdogSlots) {
+        R_THROW(os::ResultOutOfResource());
+    }
+
+    const size_t index = g_watchdog_count;
     const s32 priority = os::GetThreadCurrentPriority(os::GetCurrentThread());
-    const Result result = os::CreateThread(std::addressof(g_watchdog_thread), WatchdogThreadMain, nullptr, g_watchdog_stack, sizeof(g_watchdog_stack), priority);
+    const Result result = os::CreateThread(std::addressof(g_watchdog_threads[index]), WatchdogThreadMain, nullptr, g_watchdog_stacks[index], WatchdogStackSize, priority);
     if (R_FAILED(result)) {
         return result;
     }
 
-    os::SetThreadNamePointer(std::addressof(g_watchdog_thread), "runx_module.Watchdog");
-    os::StartThread(std::addressof(g_watchdog_thread));
+    os::SetThreadNamePointer(std::addressof(g_watchdog_threads[index]), "runx_module.Watchdog");
+    g_watchdog_count++;
+    os::StartThread(std::addressof(g_watchdog_threads[index]));
 
     R_SUCCEED();
 }
@@ -248,9 +261,12 @@ void NotifyServiceLoopEntered() {
 }
 
 void StopWatchdog() {
-    /* Сигнал выводит сторожа из ожидания, если он ещё ждёт. Дождавшись потока, основной поток может спокойно разбирать лог, sm и кучу файловой системы. */
+    /* Сигнал выводит сторожа из ожидания, если он ещё ждёт. Дождавшись потоков, основной поток может спокойно
+       разбирать лог, sm и кучу файловой системы. Уже остановленный сторож дожидается мгновенно. */
     g_service_loop_event.Signal();
-    os::WaitThread(std::addressof(g_watchdog_thread));
+    for (size_t i = 0; i < g_watchdog_count; i++) {
+        os::WaitThread(std::addressof(g_watchdog_threads[i]));
+    }
 }
 
 bool LockMitmRegistration() {

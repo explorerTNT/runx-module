@@ -15,8 +15,10 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
+#include "runx_activate_delay.hpp"
 #include "runx_host_rules.hpp"
 #include "runx_lease_file.hpp"
+#include "runx_limits_diag.hpp"
 #include "runx_log.hpp"
 #include "runx_mitm_guard.hpp"
 #include "runx_process_filter.hpp"
@@ -62,8 +64,9 @@ void FinalizeFsHeap() { lmem::DestroyExpHeap(g_fs_heap_handle); }
 } // namespace ssl
 
 namespace {
-/* Буфер кучи для стандартного аллокатора. */
-constexpr size_t MallocBufferSize = 1_MB;
+/* Буфер кучи для стандартного аллокатора. Статическая память модуля входит в общий лимит памяти системных
+   процессов, поэтому буфер рассчитан на одну игру: объекты службы и контексты соединений весят килобайты. */
+constexpr size_t MallocBufferSize = 256_KB;
 alignas(os::MemoryPageSize) constinit u8 g_malloc_buffer[MallocBufferSize];
 } // namespace
 
@@ -132,16 +135,29 @@ enum PortIndex {
 using runx::MitmSslServiceName;
 using runx::MitmSslSystemServiceName;
 
+/* Память менеджера пропорциональна этим числам, и вся она входит в общий лимит памяти системных процессов.
+   Поэтому размеры рассчитаны на одну игру, а не с запасом на всю систему: с прежними значениями модуль
+   занимал 11 МБ статической памяти, и на консоли с исчерпанным лимитом из-за этого аварийно завершался
+   домашний экран. */
 struct ServerOptions {
+    /* Буфер одного сеанса. Он обязан быть не меньше буфера настоящей службы ssl, поэтому размер взят
+       как в network_mitm. */
     static constexpr size_t PointerBufferSize = 0x10000;
-    static constexpr size_t MaxDomains = 0x40;
-    static constexpr size_t MaxDomainObjects = 0x4000;
+
+    /* Домены и их объекты заводятся на сеансы и контексты соединений игры. */
+    static constexpr size_t MaxDomains = 0x10;
+    static constexpr size_t MaxDomainObjects = 0x100;
     static constexpr bool CanDeferInvokeRequest = false;
     static constexpr bool CanManageMitmServers = true;
 };
 
+/* Одновременные сеансы на одну службу. Игра открывает у службы ssl один-два сеанса, так что восьми хватает
+   с запасом. Память менеджера растёт с числом сеансов: на каждый сеанс приходится буфер размером
+   PointerBufferSize. */
+constexpr size_t MaxSessionsPerManager = 8;
+
 class ServerManager final
-    : public ams::sf::hipc::ServerManager<PortIndex_Count, ServerOptions> {
+    : public ams::sf::hipc::ServerManager<PortIndex_Count, ServerOptions, MaxSessionsPerManager> {
   private:
     virtual Result OnNeedsToAccept(int port_index, Server *server) override;
 };
@@ -372,6 +388,84 @@ bool HasConfigFlag(const char *file_name) {
     return true;
 }
 
+/* Файл отсрочки: с ним перехват регистрируется не при загрузке, а через указанное число миллисекунд после
+   запуска модуля. Пока идёт отсрочка, модуль ничего не перехватывает. */
+constexpr const char *ActivateDelayPathFormat = "%s:/atmosphere/config/runx-module/activate-delay.txt";
+
+/* Само число занимает немного места, остальное в файле могут занимать комментарии. */
+constexpr size_t ActivateDelayFileLengthMax = 256;
+
+/* Отсрочка проходит отрезками не длиннее секунды: для системы это одно ожидание. */
+constexpr unsigned ActivateDelaySliceMs = 1000;
+
+enum class DelayReading {
+    Immediate, /* Файла нет или в нём 0: перехват регистрируется сразу. */
+    Delayed,   /* Перехват регистрируется через delay_ms после запуска модуля. */
+    Damaged,   /* Файл не читается или повреждён: модуль выключен, как при повреждённом файле аренды. */
+};
+
+DelayReading ReadActivateDelay(unsigned *out_delay_ms) {
+    *out_delay_ms = 0;
+
+    char path[0x80];
+    util::SNPrintf(path, sizeof(path), ActivateDelayPathFormat, ams::fs::impl::SdCardFileSystemMountName);
+
+    fs::FileHandle handle;
+    const Result open_result = fs::OpenFile(std::addressof(handle), path, fs::OpenMode_Read);
+    if (R_FAILED(open_result)) {
+        if (fs::ResultPathNotFound::Includes(open_result)) {
+            return DelayReading::Immediate;
+        }
+
+        runx::LogLine("Не удалось прочитать atmosphere/config/runx-module/activate-delay.txt: ошибка %u-%u. Модуль выключен, перехват не регистрируется",
+                      static_cast<unsigned>(open_result.GetModule()), static_cast<unsigned>(open_result.GetDescription()));
+        return DelayReading::Damaged;
+    }
+    ON_SCOPE_EXIT { fs::CloseFile(handle); };
+
+    /* Читается на байт больше допустимого, чтобы заметить лишние данные. */
+    char data[ActivateDelayFileLengthMax + 1];
+    size_t read_size = 0;
+    const Result read_result = fs::ReadFile(std::addressof(read_size), handle, 0, data, sizeof(data));
+    if (R_FAILED(read_result)) {
+        runx::LogLine("Не удалось прочитать atmosphere/config/runx-module/activate-delay.txt: ошибка %u-%u. Модуль выключен, перехват не регистрируется",
+                      static_cast<unsigned>(read_result.GetModule()), static_cast<unsigned>(read_result.GetDescription()));
+        return DelayReading::Damaged;
+    }
+
+    /* Файл длиннее допустимого считается повреждённым: его содержимое не разбирается. */
+    if (read_size > ActivateDelayFileLengthMax) {
+        runx::LogLine("Файл atmosphere/config/runx-module/activate-delay.txt длиннее %u байт. Модуль выключен, перехват не регистрируется",
+                      static_cast<unsigned>(ActivateDelayFileLengthMax));
+        return DelayReading::Damaged;
+    }
+
+    const runx::activate_delay::Decision decision = runx::activate_delay::Decide(data, read_size);
+    switch (decision.verdict) {
+        case runx::activate_delay::Verdict::Immediate:
+            return DelayReading::Immediate;
+        case runx::activate_delay::Verdict::Delayed:
+            *out_delay_ms = decision.delay_ms;
+            return DelayReading::Delayed;
+        case runx::activate_delay::Verdict::NotANumber:
+            runx::LogLine("В файле activate-delay.txt нет десятичного числа от 0 до %u: модуль выключен, перехват не регистрируется",
+                          static_cast<unsigned>(runx::activate_delay::DelayMsMax));
+            return DelayReading::Damaged;
+        case runx::activate_delay::Verdict::TooLarge:
+            runx::LogLine("В файле activate-delay.txt число больше %u: модуль выключен, перехват не регистрируется",
+                          static_cast<unsigned>(runx::activate_delay::DelayMsMax));
+            return DelayReading::Damaged;
+        AMS_UNREACHABLE_DEFAULT_CASE();
+    }
+}
+
+void WaitActivateDelay(unsigned delay_ms) {
+    for (unsigned waited = 0; waited < delay_ms; waited += ActivateDelaySliceMs) {
+        const unsigned slice = std::min(ActivateDelaySliceMs, delay_ms - waited);
+        os::SleepThread(TimeSpan::FromMilliSeconds(static_cast<s64>(slice)));
+    }
+}
+
 void Main() {
     /* Задаём имя потока. */
     os::SetThreadNamePointer(os::GetCurrentThread(),
@@ -407,6 +501,43 @@ void Main() {
     }
 
     runx::LogLine("Модуль RunX %d.%d.%d запущен: перехват ssl и ssl:s включён для процессов из списка", RUNX_MODULE_VERSION_MAJOR, RUNX_MODULE_VERSION_MINOR, RUNX_MODULE_VERSION_MICRO);
+
+    /* Диагностика лимитов запускается сразу после аренды, раньше любого шага, который может повлиять на систему:
+       в лог попадает расход ресурсов и до регистрации перехвата, и после неё. Неудача запуска меняет только
+       состав лога. */
+    {
+        const Result diag_result = runx::limits_diag::Start();
+        if (R_FAILED(diag_result)) {
+            runx::LogLine("Диагностика лимитов не запущена: не удалось создать поток, ошибка %u-%u. На работу модуля это не влияет",
+                          static_cast<unsigned>(diag_result.GetModule()), static_cast<unsigned>(diag_result.GetDescription()));
+        }
+    }
+    ON_SCOPE_EXIT { runx::limits_diag::Stop(); };
+
+    /* Отложенная активация: пока идёт отсрочка, модуль ничего не перехватывает. */
+    unsigned delay_ms = 0;
+    if (ReadActivateDelay(std::addressof(delay_ms)) == DelayReading::Damaged) {
+        FinishWithoutMitm();
+        return;
+    }
+    if (delay_ms > 0) {
+        runx::LogLine("Отложенная активация: перехват регистрируется через %u мс. До этого момента модуль ничего не перехватывает", delay_ms);
+
+        /* Сторож останавливается на время ожидания: его срок отсчитывается от запуска модуля и вышел бы,
+           пока перехвата ещё нет. После ожидания срок отсчитывается заново. */
+        runx::StopWatchdog();
+        WaitActivateDelay(delay_ms);
+
+        runx::LogLine("Отложенная активация: время ожидания вышло, перехват регистрируется");
+        runx::MarkModuleStart();
+        const Result restart_result = runx::StartWatchdog();
+        if (R_FAILED(restart_result)) {
+            runx::LogLine("Не удалось повторно запустить предохранитель: ошибка %u-%u. Модуль выключен, перехват не регистрируется",
+                          static_cast<unsigned>(restart_result.GetModule()), static_cast<unsigned>(restart_result.GetDescription()));
+            FinishWithoutMitm();
+            return;
+        }
+    }
 
     /* Список процессов и правила читаются до запуска обслуживания и до регистрации перехвата:
        запросы не обрабатываются по неполным правилам. */
