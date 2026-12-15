@@ -112,7 +112,16 @@ Result SslContextImpl::RemoveClientPki(u64 certificate_id) {
 
 Result SslContextImpl::RegisterInternalPki(const ams::ssl::sf::InternalPki &pki, ams::sf::Out<u64> certificate_id) {
     RUNX_TRACE("RegisterInternalPki");
-    R_TRY(sslContextRegisterInternalPki_sfMitm(m_forward_service.get(), static_cast<u32>(pki), certificate_id.GetPointer()));
+
+    /* Та же подмена, что и для системной службы: сгенерированный сертификат вместо недоступного внутреннего. */
+    const Result register_result = sslContextRegisterInternalPki_sfMitm(m_forward_service.get(), static_cast<u32>(pki), certificate_id.GetPointer());
+    if (R_SUCCEEDED(register_result) || !ams::runx::device_cert::IsFallbackEnabled()) {
+        return register_result;
+    }
+    ams::runx::LogLine("Процесс %016lX, внутренний сертификат %u не зарегистрирован (ошибка %u-%u): подставлен сгенерированный",
+                       static_cast<unsigned long>(m_client_info.program_id.value), static_cast<unsigned>(pki),
+                       static_cast<unsigned>(register_result.GetModule()), static_cast<unsigned>(register_result.GetDescription()));
+    R_TRY(sslContextImportClientPki_sfMitm(m_forward_service.get(), ams::runx::device_cert::Certificate(), ams::runx::device_cert::CertificateSize(), ams::runx::device_cert::Password, ams::runx::device_cert::PasswordSize, certificate_id.GetPointer()));
 
     R_SUCCEED();
 }

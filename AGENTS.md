@@ -37,7 +37,8 @@
 
 - `runx_module/source/runx_host_rules.*`: правила замены и блокировки имён.
 - `runx_module/source/runx_process_filter.*`: список процессов, которые перехватываются.
-- `runx_module/source/runx_device_cert.*`: подмена сертификата устройства при стёртом PRODINFO (флаг `device-cert-fallback.flag`). Архив сертификата создаёт при сборке сценарий `tools/gen-device-cert.sh` в `source/generated/`; ключ случайный и в репозиторий не попадает.
+- `runx_module/source/runx_device_cert.*`: подмена сертификата устройства при стёртом PRODINFO (флаг `device-cert-fallback.flag`): при `RegisterInternalPki` (ошибка `0x167B` службы `ssl:s`) и при `ImportClientPki`.
+- Системная служба `ssl:s`: команды контекста и службы пишутся в журнал так же, как для обычной службы `ssl`. Без этого вызовы `account`, `npns` и `nim` невидимы. Это правило появилось после того, как отказ `0x167B` на `RegisterInternalPki` не был виден в журнале. Архив сертификата создаёт при сборке сценарий `tools/gen-device-cert.sh` в `source/generated/`; ключ случайный и в репозиторий не попадает.
 - `runx_module/source/runx_host_matching.hpp`: сравнение имён без зависимостей от платформы.
 - `runx_module/source/runx_ssl_connection_impl.*`: перехват соединений, здесь принимается решение по имени сервера.
 - `runx_module/source/runx_lease.hpp`: решение об аренде без зависимостей от платформы: разбирает содержимое `enable.txt` и решает, включаться ли.

@@ -16,11 +16,15 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include "runx_ssl_for_system_service_impl.hpp"
+#include "runx_log.hpp"
 #include "shim/ssl_shim.h"
 #include <stratosphere.hpp>
 
 namespace ams::ssl::sf::impl {
+
+#define RUNX_TRACE(COMMAND) ams::runx::TraceCommand(m_client_info.program_id.value, "служба", COMMAND)
 Result SslServiceForSystemImpl::CreateContext(const ams::ssl::sf::SslVersion &version, const ams::sf::ClientProcessId &client_pid, ams::sf::Out<ams::sf::SharedPointer<ams::ssl::sf::ISslContext>> out) {
+    RUNX_TRACE("CreateContext");
     /* Контекст всегда проходит через модуль: иначе модуль не увидит соединения этого процесса. */
     Service out_tmp;
     R_TRY(sslsCreateContext_sfMitm(m_forward_service.get(), static_cast<u32>(version), static_cast<u64>(client_pid.GetValue()), static_cast<u64>(client_pid.GetValue()), std::addressof(out_tmp)));
@@ -42,6 +46,7 @@ Result SslServiceForSystemImpl::GetCertificates(const ams::sf::InArray<ams::ssl:
 }
 
 Result SslServiceForSystemImpl::CreateContextForSystem(const ams::ssl::sf::SslVersion &version, const ams::sf::ClientProcessId &client_pid, ams::sf::Out<ams::sf::SharedPointer<ams::ssl::sf::ISslContextForSystem>> out) {
+    RUNX_TRACE("CreateContextForSystem");
     /* Контекст всегда проходит через модуль: иначе модуль не увидит соединения этого процесса. */
     Service out_tmp;
     R_TRY(sslsCreateContextForSystem_sfMitm(m_forward_service.get(), static_cast<u32>(version), static_cast<u64>(client_pid.GetValue()), static_cast<u64>(client_pid.GetValue()), std::addressof(out_tmp)));
