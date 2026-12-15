@@ -49,13 +49,14 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <switch/runtime/devices/socket.h>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 
 namespace {
 
-constexpr const char *ProgramVersion = "0.1.2";
+constexpr const char *ProgramVersion = "0.1.3";
 constexpr const char *DefaultAddress = "91.199.147.209";
 constexpr const char *DefaultName    = "runx.91.199.147.209.sslip.io";
 constexpr u16 ServerPort             = 443;
@@ -278,44 +279,56 @@ void ReportVerifyError(SslConnection &connection) {
 }
 
 /* Готовит соединение: контекст, подключение, сокет, флаги проверки и режим ввода-вывода.
-   Возвращает false и печатает причину, если служба TLS отказала на подготовке. */
-bool PrepareConnection(const Case &test, int fd, SslContext &context, SslConnection &connection, bool &has_context, bool &has_connection) {
-    Result result = sslCreateContext(&context, SslVersion_Auto);
-    has_context = R_SUCCEEDED(result);
+   Возвращает false и печатает причину, если служба TLS отказала на подготовке.
+   service_fd получает дескриптор, который вернула служба: его нужно закрыть до закрытия соединения.
+   Дескриптор сокета передаётся только через обёртку libnx: она переводит дескриптор программы
+   в дескриптор драйвера сокетов. Если передать его напрямую, служба его не находит. */
+bool PrepareConnection(const Case &test, int fd, SslContext &context, SslConnection &connection, bool &has_context, bool &has_connection, int &service_fd) {
+    has_context    = false;
+    has_connection = false;
+    service_fd     = -1;
 
-    char code[16];
-    Describe(result, code, sizeof(code));
-    if (has_context) {
-        result = sslContextCreateConnection(&context, &connection);
-        has_connection = R_SUCCEEDED(result);
-        Describe(result, code, sizeof(code));
-    }
-    if (has_connection) {
-        int service_fd = -1;
-        result = sslConnectionSetSocketDescriptor(&connection, fd, &service_fd);
-        has_connection = R_SUCCEEDED(result);
-        Describe(result, code, sizeof(code));
-    }
-    if (has_connection) {
-        result = sslConnectionSetVerifyOption(&connection, test.verify_option);
-        has_connection = R_SUCCEEDED(result);
-        Describe(result, code, sizeof(code));
-    }
-    if (has_connection) {
-        result = sslConnectionSetIoMode(&connection, test.non_blocking_loop ? SslIoMode_NonBlocking : SslIoMode_Blocking);
-        has_connection = R_SUCCEEDED(result);
-        Describe(result, code, sizeof(code));
-    }
-    if (has_connection && !test.non_blocking_loop) {
-        result = sslConnectionSetIoTimeout(&connection, IoTimeoutMs);
-        has_connection = R_SUCCEEDED(result);
-        Describe(result, code, sizeof(code));
+    const char *step = "";
+    char code[16] = "0-0";
+
+    /* Выполняет шаг службы TLS, запоминает его название и код результата. Возвращает true при успехе. */
+    const auto run = [&](const char *name, Result next) {
+        step = name;
+        Describe(next, code, sizeof(code));
+        return R_SUCCEEDED(next);
+    };
+
+    if (run("CreateContext", sslCreateContext(&context, SslVersion_Auto))) {
+        has_context = true;
+        if (run("CreateConnection", sslContextCreateConnection(&context, &connection))) {
+            has_connection = true;
+
+            step = "SetSocketDescriptor";
+            errno = 0;
+            const int returned_fd = socketSslConnectionSetSocketDescriptor(&connection, fd);
+            Describe(socketGetLastResult(), code, sizeof(code));
+            if (returned_fd < 0 && errno != ENOENT) {
+                has_connection = false;
+            } else if (returned_fd >= 0) {
+                service_fd = returned_fd;
+            }
+
+            if (has_connection && run("SetVerifyOption", sslConnectionSetVerifyOption(&connection, test.verify_option))) {
+                if (run("SetIoMode", sslConnectionSetIoMode(&connection, test.non_blocking_loop ? SslIoMode_NonBlocking : SslIoMode_Blocking))) {
+                    if (test.non_blocking_loop) {
+                        run("ready", 0);
+                    } else {
+                        run("SetIoTimeout", sslConnectionSetIoTimeout(&connection, IoTimeoutMs));
+                    }
+                }
+            }
+        }
     }
 
-    if (!has_connection) {
-        SAY("TLS service could not prepare the connection: error %s", "Служба TLS не подготовила соединение: ошибка %s", code);
+    if (!has_context || !has_connection) {
+        SAY("TLS service refused the connection at step %s: error %s", "Служба TLS отказала на шаге %s: ошибка %s", step, code);
     }
-    return has_connection;
+    return has_context && has_connection;
 }
 
 /* Выполняет одну проверку. Возвращает true, только если результат совпал с ожидаемым. */
@@ -334,8 +347,9 @@ bool RunCase(const Case &test) {
     SslConnection connection{};
     bool has_context    = false;
     bool has_connection = false;
+    int service_fd      = -1;
 
-    if (PrepareConnection(test, fd, context, connection, has_context, has_connection)) {
+    if (PrepareConnection(test, fd, context, connection, has_context, has_connection, service_fd)) {
         Result result = sslConnectionSetHostName(&connection, test.host_name, static_cast<u32>(strlen(test.host_name) + 1));
         char code[16];
         Describe(result, code, sizeof(code));
@@ -369,6 +383,9 @@ bool RunCase(const Case &test) {
         }
     }
 
+    if (service_fd >= 0) {
+        close(service_fd);
+    }
     if (has_connection) {
         sslConnectionClose(&connection);
     }
