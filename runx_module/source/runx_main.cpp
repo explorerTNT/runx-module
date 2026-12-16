@@ -128,31 +128,34 @@ void Startup() {
 
 namespace ssl::sf::impl {
 
+/* Менеджеры серверов разделены по времени регистрации. Службы ssl и ssl:s перехватываются сразу после
+   их появления в sm: системные процессы обращаются к ним на 14-21-й секундах загрузки и не должны получить
+   прямой сеанс. Служба appletAE появляется позже, её регистрирует менеджер апплетов, который сам обращается
+   к службе ssl при запуске. Её перехват нужен только диагностике веб-апплета, поэтому ставится отдельным
+   менеджером и отдельным потоком после запуска обслуживания ssl. Ждать appletAE перед регистрацией ssl
+   нельзя: при раннем объявлении перехвата менеджер апплетов ждёт ssl, модуль ждёт appletAE, и обе стороны
+   отпускает только истечение 30-секундного ожидания (сборка 0.2.3). */
 enum PortIndex {
     PortIndex_SslMitm,
     PortIndex_SslSystemMitm,
-    PortIndex_AppletMitm,
     PortIndex_Count,
 };
+
+constexpr size_t SslPortCount = static_cast<size_t>(PortIndex_Count);
+
+/* В менеджере апплетов порт один. */
+constexpr int AppletPortIndex        = 0;
+constexpr size_t AppletPortCount     = 1;
 
 /* Имена перехватываемых служб общие для всего модуля: они нужны и при запуске, и предохранителю. */
 using runx::MitmSslServiceName;
 using runx::MitmSslSystemServiceName;
 using runx::MitmAppletServiceName;
 
-/* Имя службы для строки журнала при приёме подключения. */
-constexpr const char *ServiceNameForPort(int port_index) {
-    switch (port_index) {
-        case PortIndex_SslSystemMitm: return "ssl:s";
-        case PortIndex_AppletMitm:    return "appletAE";
-        default:                      return "ssl";
-    }
-}
-
 /* Память менеджера пропорциональна этим числам, и вся она входит в общий лимит памяти системных процессов.
    Поэтому размеры рассчитаны на одну игру, а не с запасом на всю систему: с прежними значениями модуль
    занимал 11 МБ статической памяти, и на консоли с исчерпанным лимитом из-за этого аварийно завершался
-   домашний экран. */
+   домашнее меню. */
 struct ServerOptions {
     /* Буфер одного сеанса. Он обязан быть не меньше буфера настоящей службы ssl. Настоящая служба сообщает
        нулевой размер (строка «Буфер настоящей службы ssl» в логе), значит клиентам буфер не нужен.
@@ -167,6 +170,16 @@ struct ServerOptions {
     static constexpr bool CanManageMitmServers = true;
 };
 
+/* Менеджер апплета обслуживает только браузер привязки и обработчик его страниц. Запас записей домена
+   тот же, что у менеджеров ssl: на нём построена проверка номера объекта в обёртке. */
+struct AppletServerOptions {
+    static constexpr size_t PointerBufferSize = 0;
+    static constexpr size_t MaxDomains = 0x4;
+    static constexpr size_t MaxDomainObjects = runx::DomainObjectsMax;
+    static constexpr bool CanDeferInvokeRequest = false;
+    static constexpr bool CanManageMitmServers = true;
+};
+
 /* Одновременные сеансы на одну службу. Игра открывает у службы ssl один-два сеанса. Для перехвата
    отдельных системных процессов запас нужен больше: каждый из них держит свой сеанс службы ssl:s.
    Память менеджера растёт с числом сеансов, но буфер сеанса нулевой, поэтому сеанс стоит немного.
@@ -175,26 +188,54 @@ struct ServerOptions {
 constexpr size_t MaxSessionsPerManager = 32;
 static_assert(PortIndex_Count + MaxSessionsPerManager <= 64, "Предел числа сеансов менеджера в библиотеке");
 
+/* Одновременные сеансы менеджера апплета: браузер привязки держит один-два сеанса службы appletAE. */
+constexpr size_t MaxSessionsPerAppletManager = 8;
+static_assert(AppletPortCount + MaxSessionsPerAppletManager <= 64, "Предел числа сеансов менеджера в библиотеке");
+
 /* Сеанс в списке ожидания помечен этим значением. Перечисление меток закрыто в базовом классе библиотеки,
    значение сверено с ним по исходникам (UserDataTag::Session). */
 constexpr uintptr_t SessionHolderTag = 2;
 
 void LogUnansweredRequest();
 
-class ServerManager final
-    : public ams::sf::hipc::ServerManager<PortIndex_Count, ServerOptions, MaxSessionsPerManager> {
+/* Менеджер серверов модуля. Для служб ssl он принимает две службы, для апплета одну; цикл обслуживания
+   и приём сеанса общие. */
+template<bool ForApplet>
+class RunxServerManager final
+    : public ams::sf::hipc::ServerManager<ForApplet ? AppletPortCount : SslPortCount,
+                                                std::conditional_t<ForApplet, AppletServerOptions, ServerOptions>,
+                                                ForApplet ? MaxSessionsPerAppletManager : MaxSessionsPerManager> {
   private:
+    using BaseType = ams::sf::hipc::ServerManager<ForApplet ? AppletPortCount : SslPortCount,
+                                                   std::conditional_t<ForApplet, AppletServerOptions, ServerOptions>,
+                                                   ForApplet ? MaxSessionsPerAppletManager : MaxSessionsPerManager>;
+    using Server = typename BaseType::Server;
+
+    /* Имя службы для строки журнала при приёме подключения. */
+    static constexpr const char *ServiceNameForPort(int port_index) {
+        if constexpr (ForApplet) {
+            AMS_UNUSED(port_index);
+            return "appletAE";
+        } else {
+            return port_index == PortIndex_SslSystemMitm ? "ssl:s" : "ssl";
+        }
+    }
+
     virtual Result OnNeedsToAccept(int port_index, Server *server) override;
   public:
     void LoopProcessSafely();
 };
+
+using ServerManager       = RunxServerManager<false>;
+using AppletServerManager = RunxServerManager<true>;
 
 /* Цикл обслуживания, который не завершает процесс на ошибке обработки запроса. Штатный цикл библиотеки
    любую ошибку превращает в аварийное завершение модуля, а после него диспетчер служб запускает модуль
    заново, и все подключённые клиенты теряют сеансы. Здесь ошибка на сеансе закрывает только этот сеанс:
    его клиент получает «сеанс закрыт», остальные клиенты работают. Ошибки приёма подключения, как и раньше,
    завершают модуль: не принятый сеанс перехвата иначе остался бы ждать клиента бесконечно. */
-void ServerManager::LoopProcessSafely() {
+template<bool ForApplet>
+void RunxServerManager<ForApplet>::LoopProcessSafely() {
     while (auto *holder = this->WaitSignaled()) {
         const bool is_session = os::GetMultiWaitHolderUserData(holder) == SessionHolderTag;
         const Result result   = this->Process(holder);
@@ -278,9 +319,11 @@ void LogUnansweredRequest() {
 
 ServerManager g_server_manager_for_user;
 ServerManager g_server_manager_for_system;
+AppletServerManager g_server_manager_for_applet;
 
-Result ServerManager::OnNeedsToAccept(int port_index, Server *server) {
-    const char *service_name = ServiceNameForPort(port_index);
+template<bool ForApplet>
+Result RunxServerManager<ForApplet>::OnNeedsToAccept(int port_index, Server *server) {
+    const char *service_name = RunxServerManager::ServiceNameForPort(port_index);
 
     /* Строка пишется до обращения к sm: по ней видно, что подключение дошло до модуля. */
     runx::LogLine("Подключение к службе %s принимается", service_name);
@@ -306,49 +349,58 @@ Result ServerManager::OnNeedsToAccept(int port_index, Server *server) {
         }
     }
 
-    switch (port_index) {
-    case PortIndex_SslMitm:
-        runx::LogLine("Процесс %016lx подключился к службе ssl", static_cast<unsigned long>(client_info.program_id.value));
-        R_RETURN(this->AcceptMitmImpl(
-            server,
-            ams::sf::CreateSharedObjectEmplaced<ISslService, SslServiceImpl>(
-                decltype(forward_service)(forward_service), client_info),
-            forward_service));
-    case PortIndex_SslSystemMitm:
-        runx::LogLine("Процесс %016lx подключился к службе ssl:s", static_cast<unsigned long>(client_info.program_id.value));
-        R_RETURN(this->AcceptMitmImpl(
-            server,
-            ams::sf::CreateSharedObjectEmplaced<ISslServiceForSystem,
-                                                SslServiceForSystemImpl>(
-                decltype(forward_service)(forward_service), client_info),
-            forward_service));
-    case PortIndex_AppletMitm:
+    if constexpr (ForApplet) {
+        AMS_UNUSED(port_index);
         runx::LogLine("Процесс %016lx подключился к службе appletAE", static_cast<unsigned long>(client_info.program_id.value));
-        {
-            const Result accept_result = this->AcceptMitmImpl(
-                server,
-                ams::sf::CreateSharedObjectEmplaced<ams::runx::applet::sf::IAppletProxiesService,
-                                                    ams::runx::applet::sf::impl::AppletProxiesServiceImpl>(
-                    decltype(forward_service)(forward_service), client_info),
-                forward_service);
-            if (R_SUCCEEDED(accept_result)) {
-                runx::LogLine("Сеанс службы appletAE зарегистрирован: запросы процесса %016lx принимает модуль",
-                              static_cast<unsigned long>(client_info.program_id.value));
-            }
-            R_RETURN(accept_result);
+        const Result accept_result = this->AcceptMitmImpl(
+            server,
+            ams::sf::CreateSharedObjectEmplaced<ams::runx::applet::sf::IAppletProxiesService,
+                                                ams::runx::applet::sf::impl::AppletProxiesServiceImpl>(
+                decltype(forward_service)(forward_service), client_info),
+            forward_service);
+        if (R_SUCCEEDED(accept_result)) {
+            runx::LogLine("Сеанс службы appletAE зарегистрирован: запросы процесса %016lx принимает модуль",
+                          static_cast<unsigned long>(client_info.program_id.value));
         }
-        AMS_UNREACHABLE_DEFAULT_CASE();
+        R_RETURN(accept_result);
+    } else {
+        switch (port_index) {
+            case PortIndex_SslMitm:
+                runx::LogLine("Процесс %016lx подключился к службе ssl", static_cast<unsigned long>(client_info.program_id.value));
+                R_RETURN(this->AcceptMitmImpl(
+                    server,
+                    ams::sf::CreateSharedObjectEmplaced<ISslService, SslServiceImpl>(
+                        decltype(forward_service)(forward_service), client_info),
+                    forward_service));
+            case PortIndex_SslSystemMitm:
+                runx::LogLine("Процесс %016lx подключился к службе ssl:s", static_cast<unsigned long>(client_info.program_id.value));
+                R_RETURN(this->AcceptMitmImpl(
+                    server,
+                    ams::sf::CreateSharedObjectEmplaced<ISslServiceForSystem,
+                                                        SslServiceForSystemImpl>(
+                        decltype(forward_service)(forward_service), client_info),
+                    forward_service));
+            AMS_UNREACHABLE_DEFAULT_CASE();
+        }
     }
 }
 
-constexpr size_t TotalThreads = 5;
+/* Потоки обслуживания: основной поток и дополнительные. Основной поток обслуживает ssl:s (или ssl, если
+   ssl:s в этой версии системы нет), четыре дополнительных чередуют ssl:s и ssl, ещё один обслуживает
+   перехват апплета. */
+constexpr size_t SslExtraThreads = 4;
+constexpr size_t AppletThreadIndex = SslExtraThreads;
+constexpr size_t NumExtraThreads = SslExtraThreads + 1;
+constexpr size_t TotalThreads = NumExtraThreads + 1;
 static_assert(TotalThreads >= 1, "TotalThreads");
-constexpr size_t NumExtraThreads = TotalThreads - 1;
 constexpr size_t ThreadStackSize = 0x8000;
 alignas(os::MemoryPageSize) u8
     g_extra_thread_stacks[NumExtraThreads][ThreadStackSize];
 
 os::ThreadType g_extra_threads[NumExtraThreads];
+
+/* Поток апплета запускается позже остальных, после регистрации перехвата appletAE. */
+constinit bool g_applet_thread_started = false;
 
 void LoopServerThreadForUser(void *) {
     /* Бесконечно обслуживаем службу для приложений. */
@@ -360,50 +412,65 @@ void LoopServerThreadForSystem(void *) {
     g_server_manager_for_system.LoopProcessSafely();
 }
 
+void LoopServerThreadForApplet(void *) {
+    /* Бесконечно обслуживаем перехват апплета. */
+    g_server_manager_for_applet.LoopProcessSafely();
+}
+
 /* Создаёт дополнительные потоки обслуживания, не запуская их. Вызывается до регистрации перехвата:
    если поток создать не удалось, ошибка возвращается как Result, и модуль завершается, ничего не перехватывая. */
 Result CreateServerThreads() {
-    if constexpr (NumExtraThreads > 0) {
-        const bool has_system_manager = runx::HasSystemMitmService();
-        const s32 priority =
-            os::GetThreadCurrentPriority(os::GetCurrentThread());
-        for (size_t i = 0; i < NumExtraThreads; i++) {
-            /* Потоки с чётным номером обслуживают ssl:s, с нечётным ssl. Без ssl:s все потоки обслуживают ssl. */
-            const bool serves_system = has_system_manager && i % 2 == 0;
-            const Result result = os::CreateThread(
-                g_extra_threads + i,
-                serves_system ? LoopServerThreadForSystem : LoopServerThreadForUser,
-                nullptr, g_extra_thread_stacks[i], ThreadStackSize,
-                priority);
-            if (R_FAILED(result)) {
-                return result;
-            }
+    const bool has_system_manager = runx::HasSystemMitmService();
+    const s32 priority =
+        os::GetThreadCurrentPriority(os::GetCurrentThread());
+    for (size_t i = 0; i < NumExtraThreads; i++) {
+        /* Потоки с чётным номером обслуживают ssl:s, с нечётным ssl. Без ssl:s все потоки обслуживают ssl.
+           Последний дополнительный поток обслуживает перехват апплета. */
+        const bool serves_system = has_system_manager && i % 2 == 0;
+        const auto entry = i == AppletThreadIndex ? LoopServerThreadForApplet
+                          : serves_system           ? LoopServerThreadForSystem
+                                                    : LoopServerThreadForUser;
+        const Result result = os::CreateThread(
+            g_extra_threads + i,
+            entry,
+            nullptr, g_extra_thread_stacks[i], ThreadStackSize,
+            priority);
+        if (R_FAILED(result)) {
+            return result;
         }
     }
 
     R_SUCCEED();
 }
 
-/* Запускает потоки обслуживания. Вызывается сразу после регистрации перехвата: регистрация рассчитана
-   на то, что цикл ещё не работает, а после неё запросы должны обслуживаться без промедления. */
+/* Запускает потоки обслуживания ssl. Вызывается сразу после регистрации перехвата: регистрация
+   рассчитана на то, что цикл ещё не работает, а после неё запросы должны обслуживаться без промедления. */
 void StartServerThreads() {
-    if constexpr (NumExtraThreads > 0) {
-        for (size_t i = 0; i < NumExtraThreads; i++) {
-            os::StartThread(g_extra_threads + i);
-        }
+    for (size_t i = 0; i < SslExtraThreads; i++) {
+        os::StartThread(g_extra_threads + i);
     }
 }
 
+/* Запускает поток перехвата апплета. Вызывается сразу после регистрации этого перехвата. */
+void StartAppletServerThread() {
+    os::StartThread(g_extra_threads + AppletThreadIndex);
+    g_applet_thread_started = true;
+}
+
 /* Останавливает обслуживание и ждёт потоки. Вызывается при выходе из Main после запуска потоков:
-   дальше основной поток разбирает sm и кучу файловой системы, а потоки ими пользуются. */
+   дальше основной поток разбирает sm и кучу файловой системы, а потоки ими пользуются. Поток апплета
+   ждёт только запущенным: поток, который создан и не запущен, никогда не завершается. */
 void StopServerThreads() {
     g_server_manager_for_user.RequestStopProcessing();
     g_server_manager_for_system.RequestStopProcessing();
+    g_server_manager_for_applet.RequestStopProcessing();
 
-    if constexpr (NumExtraThreads > 0) {
-        for (size_t i = 0; i < NumExtraThreads; i++) {
-            os::WaitThread(g_extra_threads + i);
-        }
+    for (size_t i = 0; i < SslExtraThreads; i++) {
+        os::WaitThread(g_extra_threads + i);
+    }
+
+    if (g_applet_thread_started) {
+        os::WaitThread(g_extra_threads + AppletThreadIndex);
     }
 }
 
@@ -735,25 +802,6 @@ void Main() {
         return;
     }
 
-    /* Служба appletAE нужна только с флагом web-applet.flag. Она регистрируется в sm позже службы ssl, поэтому
-       ждём её отдельно. Сторож останавливается на время ожидания, как при отложенной активации: его срок
-       отсчитывается от запуска модуля и вышел бы, пока перехвата ещё нет. Самого перехвата в это время нет,
-       клиентов держит только раннее объявление, а ожидание ограничено 30 секундами. */
-    bool has_applet_service = false;
-    if (HasConfigFlag("web-applet.flag")) {
-        runx::StopWatchdog();
-        has_applet_service = WaitForAppletService();
-
-        runx::MarkModuleStart();
-        const Result restart_result = runx::StartWatchdog();
-        if (R_FAILED(restart_result)) {
-            runx::LogLine("Не удалось повторно запустить предохранитель: ошибка %u-%u. Модуль выключен, перехват не регистрируется",
-                          static_cast<unsigned>(restart_result.GetModule()), static_cast<unsigned>(restart_result.GetDescription()));
-            FinishWithoutMitm();
-            return;
-        }
-    }
-
     /* Потоки обслуживания создаются до регистрации перехвата: если их создать не удалось, модуль завершается,
        пока клиенты от него не зависят. */
     const Result threads_result = CreateServerThreads();
@@ -774,8 +822,12 @@ void Main() {
         runx::LogLine("Флаг device-cert-fallback.flag: пустой сертификат устройства заменяется сгенерированным при сборке");
     }
 
-    /* Регистрируем перехват. При неудаче модуль записывает причину и завершается без аварийного отчёта:
-       чаще всего перехват уже занят другим модулем. */
+    /* Регистрируем перехват ssl и ssl:s сразу после появления служб в sm, не дожидаясь службы appletAE.
+       Системные процессы обращаются к службам на 14-21-й секундах загрузки. Ожидание appletAE перед
+       регистрацией (сборки 0.2.1-0.2.2) оставляло их мимо перехвата, а вместе с ранним объявлением
+       (сборка 0.2.3) задерживало и запуск менеджера апплетов: он ждёт службу ssl.
+       При неудаче модуль записывает причину и завершается без аварийного отчёта: чаще всего перехват
+       уже занят другим модулем. */
     Result user_result = ResultSuccess();
     Result system_result = ResultSuccess();
     {
@@ -796,22 +848,6 @@ void Main() {
         if (R_SUCCEEDED(user_result) && runx::HasSystemMitmService()) {
             system_result = g_server_manager_for_system.RegisterMitmServer<SslServiceImpl>(
                 PortIndex_SslSystemMitm, MitmSslSystemServiceName);
-        }
-
-        /* Перехват службы appletAE для веб-апплета включается только флагом web-applet.flag: без флага модуль
-           не задаёт диспетчеру служб ни одного лишнего вопроса, домашнее меню и остальные апплеты работают
-           как без модуля. Служба уже дождана, регистрируется до запуска обслуживания, как и перехват ssl,
-           под той же блокировкой с предохранителем. Неудача не мешает перехвату ssl: данные запуска
-           веб-апплета просто не разбираются. */
-        if (has_applet_service) {
-            const Result applet_result = g_server_manager_for_user.RegisterMitmServer<ams::runx::applet::sf::impl::AppletProxiesServiceImpl>(
-                PortIndex_AppletMitm, MitmAppletServiceName);
-            if (R_FAILED(applet_result)) {
-                runx::LogLine("Не удалось зарегистрировать перехват appletAE: ошибка %u-%u. Данные запуска веб-апплета не разбираются",
-                              static_cast<unsigned>(applet_result.GetModule()), static_cast<unsigned>(applet_result.GetDescription()));
-            } else {
-                runx::LogLine("Флаг web-applet.flag: служба appletAE перехватывается для веб-апплета, данные запуска разбираются для журнала, ничего не заменяется");
-            }
         }
     }
 
@@ -835,12 +871,50 @@ void Main() {
         }
     }
 
-    /* Обслуживание запускается сразу после регистрации. Вопросы диспетчера служб до этого момента
+    /* Обслуживание ssl запускается сразу после регистрации. Вопросы диспетчера служб до этого момента
        принимает отдельный поток библиотеки, он запускается при регистрации. */
     StartServerThreads();
     ON_SCOPE_EXIT { StopServerThreads(); };
 
     runx::LogLine("Перехват ssl зарегистрирован%s", runx::HasSystemMitmService() ? ", перехват ssl:s обрабатывается отдельно" : "");
+
+    /* Перехват службы appletAE для веб-апплета включается только флагом web-applet.flag: без флага модуль
+       не задаёт диспетчеру служб ни одного лишнего вопроса, домашнее меню и остальные апплеты работают
+       как без модуля. Служба появляется в sm позже ssl, поэтому ждём её, но не дольше 30 секунд, и ставим
+       перехват отдельным менеджером, поток которого запускается тут же. Регистрация идёт под общей
+       блокировкой с предохранителем. Неудача не мешает перехвату ssl: данные запуска веб-апплета просто
+       не разбираются. */
+    if (HasConfigFlag("web-applet.flag")) {
+        /* Сторож останавливается на время ожидания, как при отложенной активации: его срок отсчитывается
+           от запуска модуля и вышел бы, пока основной поток не дошёл до цикла. После ожидания срок
+           отсчитывается заново. Обслуживание ssl в это время уже работает. */
+        runx::StopWatchdog();
+        const bool has_applet_service = WaitForAppletService();
+
+        runx::MarkModuleStart();
+        const Result restart_result = runx::StartWatchdog();
+        if (R_FAILED(restart_result)) {
+            /* Обслуживание ssl работает, а путь до цикла короткий: модуль продолжает без сторожа. */
+            runx::LogLine("Не удалось повторно запустить предохранитель: ошибка %u-%u. Модуль продолжает работу без сторожа",
+                          static_cast<unsigned>(restart_result.GetModule()), static_cast<unsigned>(restart_result.GetDescription()));
+        }
+
+        if (has_applet_service) {
+            if (runx::LockMitmRegistration()) {
+                ON_SCOPE_EXIT { runx::UnlockMitmRegistration(); };
+
+                const Result applet_result = g_server_manager_for_applet.RegisterMitmServer<ams::runx::applet::sf::impl::AppletProxiesServiceImpl>(
+                    AppletPortIndex, MitmAppletServiceName);
+                if (R_FAILED(applet_result)) {
+                    runx::LogLine("Не удалось зарегистрировать перехват appletAE: ошибка %u-%u. Данные запуска веб-апплета не разбираются",
+                                  static_cast<unsigned>(applet_result.GetModule()), static_cast<unsigned>(applet_result.GetDescription()));
+                } else {
+                    StartAppletServerThread();
+                    runx::LogLine("Флаг web-applet.flag: служба appletAE перехватывается для веб-апплета, данные запуска разбираются для журнала, ничего не заменяется");
+                }
+            }
+        }
+    }
 
     /* Сообщаем сторожу, что основной поток входит в цикл обслуживания. */
     runx::NotifyServiceLoopEntered();
