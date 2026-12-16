@@ -24,9 +24,6 @@
 
 namespace ams::runx::applet::sf::impl {
 
-/* Заполняется при запуске модуля, дальше только читается. */
-web_applet_mode::Sequence g_web_applet_modes{};
-
 bool AppletProxiesServiceImpl::IsWebApplet(ncm::ProgramId program_id) {
     /* Браузер привязки аккаунта и процесс, который загружает для него страницы. */
     return program_id.value == 0x0100000000001013ul || program_id.value == 0x0100000000001042ul;
@@ -121,110 +118,60 @@ namespace {
                            static_cast<unsigned>(run.offset), description);
     }
 
-    /* Текущий режим обработки данных запуска и число запусков апплета в этой загрузке. Обработчики обёртки
-       выполняются на одном потоке менеджера, отдельная синхронизация не нужна. */
-    size_t g_web_applet_launch = 0;
-    web_applet_mode::Mode g_web_applet_mode = web_applet_mode::Mode::ReplaceHost;
-
-    /* Новый запуск апплета, который показывает страницу: режим берётся из последовательности по номеру запуска. */
-    void NoteWebAppletLaunch(u64 program_id) {
-        if (program_id != 0x0100000000001042ul) {
-            return;
+    /* Решение по имени сервера из адреса страницы. Сначала правило адреса страницы из hosts.txt (строка
+       с префиксом «web:»): браузер консоли пускает только адреса из собственного списка, и правило
+       переводит адрес на разрешённый вид. Затем правило замены имени, то же, по которому служба TLS
+       меняет имя. */
+    runx::web_arg::PageDecision ResolvePage(void *, const char *host, size_t host_size) {
+        runx::web_arg::PageTail tail = runx::web_arg::PageTail::None;
+        const runx::HostDecision page = runx::g_host_rules.DecidePage(host, host_size, std::addressof(tail));
+        if (page.type == runx::HostDecisionType::Replace) {
+            return runx::web_arg::PageDecision{true, runx::web_arg::PageRule::Template, tail, page.replacement};
         }
 
-        g_web_applet_mode = web_applet_mode::For(g_web_applet_modes, g_web_applet_launch);
-        ams::runx::LogLine("Процесс %016lx: запуск апплета %u, режим данных запуска: %s",
-                           static_cast<unsigned long>(program_id), static_cast<unsigned>(g_web_applet_launch + 1),
-                           web_applet_mode::Name(g_web_applet_mode));
-        g_web_applet_launch++;
+        const runx::HostDecision name = runx::g_host_rules.Decide(host, host_size);
+        if (name.type == runx::HostDecisionType::Replace) {
+            return runx::web_arg::PageDecision{true, runx::web_arg::PageRule::Host, runx::web_arg::PageTail::None, name.replacement};
+        }
+        return runx::web_arg::PageDecision{false, runx::web_arg::PageRule::Host, runx::web_arg::PageTail::None, nullptr};
     }
 
-    /* Режим после замены имени: запись списка разрешённых адресов с именем RunX, а для вида «общая страница»
-       ещё и смена вида апплета в заголовке. Список из блока описан в открытом описании только для этого вида,
-       поэтому проверяются оба варианта. */
-    void ApplyWebAppletMode(u64 program_id, uint8_t *data, size_t size, const runx::web_arg::Block &block, const char *host) {
-        const auto pid = static_cast<unsigned long>(program_id);
-        const web_applet_mode::Mode mode = g_web_applet_mode;
-        if (mode == web_applet_mode::Mode::ReplaceHost) {
-            return;
-        }
-
-        char pattern[runx::web_arg::WhitelistTextMax];
-        if (!runx::web_arg::BuildHostWhitelist(host, std::strlen(host), pattern, sizeof(pattern))) {
-            ams::runx::LogLine("Процесс %016lx, список разрешённых адресов не добавлен: шаблон для имени %s не собрался. Данные запуска переданы апплету с заменой имени", pid, host);
-            return;
-        }
-
-        const runx::web_arg::AppendReport report = runx::web_arg::AppendTextEntry(data, size, block, runx::web_arg::WhitelistEntryType, pattern, runx::web_arg::WhitelistEntrySize);
-        switch (report.status) {
-            case runx::web_arg::AppendStatus::Appended:
-                ams::runx::LogLine("Процесс %016lx, список разрешённых адресов: добавлена запись типа 0xA размером %u, записей %u, занято %u из %u байт. Шаблон: %s",
-                                   pid, static_cast<unsigned>(runx::web_arg::WhitelistEntrySize), static_cast<unsigned>(report.count),
-                                   static_cast<unsigned>(report.used), static_cast<unsigned>(size), pattern);
-                break;
-            case runx::web_arg::AppendStatus::AlreadyPresent:
-                ams::runx::LogLine("Процесс %016lx, список разрешённых адресов: запись уже задана вызывающим процессом, модуль её не меняет", pid);
-                return;
-            case runx::web_arg::AppendStatus::NoRoom:
-                ams::runx::LogLine("Процесс %016lx, список разрешённых адресов не добавлен: в блоке нет места (занято %u из %u байт). Данные запуска переданы апплету с заменой имени",
-                                   pid, static_cast<unsigned>(report.used), static_cast<unsigned>(size));
-                return;
-            case runx::web_arg::AppendStatus::TooLong:
-                ams::runx::LogLine("Процесс %016lx, список разрешённых адресов не добавлен: шаблон длиннее записи. Данные запуска переданы апплету с заменой имени", pid);
-                return;
-            case runx::web_arg::AppendStatus::NotStorage:
-                return;
-        }
-
-        if (mode == web_applet_mode::Mode::WhitelistWebKind) {
-            const auto before = static_cast<unsigned>(block.kind);
-            runx::web_arg::SetAppletKind(data, size, runx::web_arg::AppletKindWeb);
-            ams::runx::LogLine("Процесс %016lx, вид апплета заменён с %u на %u («общая страница»)", pid, before, static_cast<unsigned>(runx::web_arg::AppletKindWeb));
-        }
-    }
-
-    /* Решение по имени сервера из адреса страницы: то же правило из hosts.txt, по которому служба TLS меняет имя. */
-    constexpr runx::web_arg::HostRule ResolvePageHost(void *, const char *host, size_t host_size, const char **out_replacement) {
-        const runx::HostDecision decision = runx::g_host_rules.Decide(host, host_size);
-        if (decision.type == runx::HostDecisionType::Replace) {
-            *out_replacement = decision.replacement;
-            return runx::web_arg::HostRule::Replace;
-        }
-        return runx::web_arg::HostRule::Keep;
-    }
-
-    /* Заменяет имя сервера в адресе страницы (запись типа 0x1) и пишет итог: имена и длины,
-       без параметров запроса. */
-    void ReplacePageHost(u64 program_id, uint8_t *data, size_t size, const runx::web_arg::Block &block) {
+    /* Меняет адрес страницы по правилам из hosts.txt и пишет итог: адреса без параметров запроса. */
+    void RewritePageAddress(u64 program_id, uint8_t *data, size_t size, const runx::web_arg::Block &block) {
         const auto pid = static_cast<unsigned long>(program_id);
         char host[runx::web_arg::HostTextMax];
         if (!runx::web_arg::CopyHost(data, size, block, host, sizeof(host))) {
             return;
         }
 
-        const runx::HostDecision decision = runx::g_host_rules.Decide(host, std::strlen(host));
-        const runx::web_arg::ReplaceReport report = runx::web_arg::ReplacePageHost(data, size, block, ResolvePageHost, nullptr);
-        const char *replacement = decision.type == runx::HostDecisionType::Replace ? decision.replacement : "";
+        const runx::web_arg::PageDecision decision = ResolvePage(nullptr, host, std::strlen(host));
+        const char *rule_name = decision.rule == runx::web_arg::PageRule::Template ? "правило адреса страницы" : "правило замены имени";
+        const runx::web_arg::ReplaceReport report = runx::web_arg::ReplacePageAddress(data, size, block, ResolvePage, nullptr);
+
+        char address[runx::web_arg::AddressTextMax];
+        const runx::web_arg::Entry *entry = runx::web_arg::FindUrlEntry(block);
+        runx::web_arg::CopyAddressHead(entry != nullptr ? data + entry->offset : nullptr, entry != nullptr ? entry->size : 0, address, sizeof(address));
         const auto old_length = static_cast<unsigned>(report.old_length);
         const auto capacity = static_cast<unsigned>(report.capacity);
+
         switch (report.status) {
             case runx::web_arg::ReplaceStatus::Replaced:
-                ams::runx::LogLine("Процесс %016lx, адрес страницы: имя сервера %s заменено на %s по правилу из hosts.txt. Адрес был %u знаков, стал %u, запись %u знаков, запас %u",
-                                   pid, host, replacement, old_length, static_cast<unsigned>(report.new_length), capacity,
+                ams::runx::LogLine("Процесс %016lx, адрес страницы заменён по правилу из hosts.txt (%s). Адрес без параметров запроса: %s. Адрес был %u знаков, стал %u, запись %u знаков, запас %u",
+                                   pid, rule_name, address, old_length, static_cast<unsigned>(report.new_length), capacity,
                                    static_cast<unsigned>(capacity > report.new_length + 1 ? capacity - report.new_length - 1 : 0));
-                /* Дальнейшие шаги режима идут только после состоявшейся замены имени. */
-                ApplyWebAppletMode(program_id, data, size, block, replacement);
                 break;
             case runx::web_arg::ReplaceStatus::TooLong:
-                ams::runx::LogLine("Процесс %016lx, адрес страницы: имя сервера %s не заменено: новое имя %s длиннее на %u знаков, адрес %u знаков не помещается в запись %u знаков. Адрес передан апплету прежним",
-                                   pid, host, replacement, static_cast<unsigned>(report.delta), old_length, capacity);
+                ams::runx::LogLine("Процесс %016lx, адрес страницы не заменён: новый адрес не помещается в запись %u знаков (прежний адрес %u знаков). Адрес передан апплету прежним",
+                                   pid, capacity, old_length);
                 break;
             case runx::web_arg::ReplaceStatus::Kept:
-                ams::runx::LogLine("Процесс %016lx, адрес страницы: имя сервера %s оставлено прежним: правила замены в hosts.txt для него нет", pid, host);
+                ams::runx::LogLine("Процесс %016lx, адрес страницы: имя сервера %s оставлено прежним, правила для него в hosts.txt нет", pid, host);
+                break;
+            case runx::web_arg::ReplaceStatus::NoTerminator:
+                ams::runx::LogLine("Процесс %016lx, адрес страницы не менялся: строка адреса не закончена нулём в записи", pid);
                 break;
             case runx::web_arg::ReplaceStatus::NotStorage:
             case runx::web_arg::ReplaceStatus::NotAddress:
-            case runx::web_arg::ReplaceStatus::NoTerminator:
                 /* Структура уже описана строками выше. */
                 break;
         }
@@ -354,7 +301,7 @@ Result StorageAccessorImpl::Read(s64 offset, const ams::sf::OutAutoSelectBuffer 
                Апплет читает дальше уже из копии. */
             const size_t total_size = static_cast<size_t>(total);
             const runx::web_arg::Block block = LogStorage(m_client_info.program_id.value, m_origin, snapshot.get(), total_size);
-            ReplacePageHost(m_client_info.program_id.value, snapshot.get(), total_size, block);
+            RewritePageAddress(m_client_info.program_id.value, snapshot.get(), total_size, block);
             m_snapshot_size = total_size;
             m_snapshot = std::move(snapshot);
 
@@ -520,8 +467,6 @@ Result AppletProxiesServiceImpl::OpenLibraryAppletProxy(const ams::sf::ClientPro
 
     ams::runx::LogLine("Процесс %016lx: открыт прокси библиотечного апплета, номер объекта у настоящей службы %u, данные запуска разбираются для журнала",
                        pid, static_cast<unsigned>(::serviceGetObjectId(std::addressof(proxy))));
-
-    NoteWebAppletLaunch(m_client_info.program_id.value);
 
     /* Здесь запрос нельзя передать настоящей службе без обработки: она уже получила его. Возвращается отказ. */
     if (!EmplaceWrappedObject<ILibraryAppletProxy, LibraryAppletProxyImpl>(out, std::addressof(proxy), m_forward_service, m_client_info)) {

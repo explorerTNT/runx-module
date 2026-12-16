@@ -281,13 +281,242 @@ inline bool CopyHost(const uint8_t *data, size_t size, const Block &block, char 
     return true;
 }
 
-/* Заменяет имя сервера в адресе страницы (первая запись типа 0x1) по решению resolver.
-   Меняется только имя после «https://»: параметры запроса не трогаются, поэтому адрес возврата
-   внутри них остаётся прежним, и апплет узнаёт его по своей записи адреса возврата.
-   Размер записи не меняется: хвост строки сдвигается, свободное место в записи расходуется,
-   а после короткой записи строка дополняется нулями. При любом сомнении адрес остаётся прежним:
-   блок разобран не полностью, строка не закончена, имя записано недопустимыми знаками,
-   нового имени нет или оно не помещается. */
+/* Разбор адреса страницы: схема, имя сервера и его конец. */
+struct PageParts {
+    size_t scheme_size;   /* 8 для https, 7 для http. */
+    size_t authority_end; /* Первая косая черта, вопрос, решётка или двоеточие после имени сервера. */
+    size_t length;        /* Длина строки без завершающего нуля. */
+};
+
+/* Адрес по схеме http или https с именем сервера из допустимых знаков, законченный нулём в пределах
+   записи. Имя сервера начинается на схеме и идёт до authority_end. */
+inline bool ParsePageAddress(const uint8_t *text, size_t capacity, PageParts *out) {
+    if (text == nullptr || out == nullptr || capacity == 0) {
+        return false;
+    }
+
+    size_t length = 0;
+    while (length < capacity && text[length] != 0) {
+        length++;
+    }
+    if (length >= capacity) {
+        return false;
+    }
+
+    size_t scheme = 0;
+    if (IsScheme(text, length)) {
+        scheme = SchemeSize;
+    } else if (length >= 7 && text[0] == 'h' && text[1] == 't' && text[2] == 't' && text[3] == 'p' && text[4] == ':' && text[5] == '/' && text[6] == '/') {
+        scheme = 7;
+    }
+    if (scheme == 0) {
+        return false;
+    }
+
+    size_t end = scheme;
+    while (end < length && !IsAuthorityEnd(static_cast<char>(text[end]))) {
+        end++;
+    }
+    if (end == scheme) {
+        return false;
+    }
+    for (size_t index = scheme; index < end; index++) {
+        if (!IsHostSymbol(static_cast<char>(text[index]))) {
+            return false;
+        }
+    }
+
+    *out = PageParts{scheme, end, length};
+    return true;
+}
+
+enum class PageRule : uint8_t {
+    Host,     /* Меняется только имя сервера, как в службе TLS. Адрес по схеме https. */
+    Template, /* Адрес собирается из шаблона правила и хвоста прежнего адреса. */
+};
+
+/* Хвост прежнего адреса, который добавляется к шаблону. */
+enum class PageTail : uint8_t {
+    None,      /* Шаблон используется целиком. */
+    Query,     /* После шаблона ставится знак вопроса и строка запроса прежнего адреса. */
+    PathQuery, /* После шаблона ставится путь прежнего адреса со строкой запроса, начиная с косой черты. */
+};
+
+struct PageDecision {
+    bool replace;
+    PageRule rule;
+    PageTail tail;
+    const char *replacement; /* Для Host новое имя сервера, для Template шаблон адреса. */
+};
+
+/* Решение по имени сервера из адреса страницы. Строки результата живут всё время вызова замены. */
+using PageResolver = PageDecision (*)(void *context, const char *host, size_t host_size);
+
+/* Заменяет в адресе страницы имя сервера: размер записи не меняется, хвост строки сдвигается,
+   после более короткого имени строка дополняется нулями. Возвращает false, если новое имя
+   не помещается или пустое. */
+inline bool ReplaceHostInPlace(uint8_t *text, size_t capacity, const PageParts &parts, const char *replacement, size_t *out_new_length) {
+    if (replacement == nullptr) {
+        return false;
+    }
+    size_t replacement_length = 0;
+    while (replacement[replacement_length] != '\0') {
+        replacement_length++;
+    }
+    if (replacement_length == 0) {
+        return false;
+    }
+
+    const size_t length = parts.length;
+    const size_t end = parts.authority_end;
+    const ptrdiff_t delta = static_cast<ptrdiff_t>(replacement_length) - static_cast<ptrdiff_t>(end - parts.scheme_size);
+    const size_t tail = length - end + 1; /* Хвост от конца имени до нуля включительно. */
+    if (delta > 0) {
+        if (static_cast<ptrdiff_t>(capacity - length - 1) < delta) {
+            return false;
+        }
+        for (ptrdiff_t index = static_cast<ptrdiff_t>(tail) - 1; index >= 0; index--) {
+            text[end + delta + index] = text[end + index];
+        }
+        for (size_t index = 0; index < replacement_length; index++) {
+            text[parts.scheme_size + index] = static_cast<uint8_t>(replacement[index]);
+        }
+    } else {
+        for (size_t index = 0; index < tail; index++) {
+            text[parts.scheme_size + replacement_length + index] = text[end + index];
+        }
+        for (size_t index = 0; index < replacement_length; index++) {
+            text[parts.scheme_size + index] = static_cast<uint8_t>(replacement[index]);
+        }
+        if (delta < 0) {
+            const size_t stale = static_cast<size_t>(-delta);
+            for (size_t index = 0; index < stale; index++) {
+                text[length + delta + 1 + index] = 0;
+            }
+        }
+    }
+
+    *out_new_length = length + static_cast<size_t>(delta);
+    return true;
+}
+
+/* Меняет адрес страницы (первая запись типа 0x1) по решению resolver и возвращает итог.
+   Для правила Host меняется только имя сервера после «https://»: параметры запроса не трогаются.
+   Для правила Template новый адрес складывается из шаблона и хвоста прежнего адреса.
+   При любом сомнении адрес остаётся прежним: блок разобран не полностью, строка не закончена,
+   имя записано недопустимыми знаками, правила нет, новый адрес не помещается в запись. */
+inline ReplaceReport ReplacePageAddress(uint8_t *data, size_t size, const Block &block, PageResolver resolver, void *context) {
+    ReplaceReport report{ReplaceStatus::NotStorage, 0, 0, 0, 0};
+    if (data == nullptr || block.layout != Layout::Ok || resolver == nullptr) {
+        return report;
+    }
+
+    const Entry *entry = FindUrlEntry(block);
+    if (entry == nullptr || entry->size == 0 || entry->offset > size || size - entry->offset < entry->size) {
+        report.status = ReplaceStatus::NotAddress;
+        return report;
+    }
+
+    uint8_t *text = data + entry->offset;
+    const size_t capacity = entry->size;
+    report.old_length = TextLength(text, capacity);
+    report.capacity = capacity;
+    if (report.old_length >= capacity) {
+        report.status = ReplaceStatus::NoTerminator;
+        return report;
+    }
+
+    PageParts parts{};
+    if (!ParsePageAddress(text, capacity, &parts)) {
+        report.status = ReplaceStatus::NotAddress;
+        return report;
+    }
+
+    report.new_length = parts.length;
+    const PageDecision decision = resolver(context, reinterpret_cast<const char *>(text + parts.scheme_size), parts.authority_end - parts.scheme_size);
+    if (!decision.replace || decision.replacement == nullptr) {
+        report.status = ReplaceStatus::Kept;
+        return report;
+    }
+
+    if (decision.rule == PageRule::Host) {
+        if (parts.scheme_size != SchemeSize) {
+            report.status = ReplaceStatus::NotAddress;
+            return report;
+        }
+        if (decision.replacement[0] == '\0') {
+            report.status = ReplaceStatus::Kept;
+            return report;
+        }
+        size_t new_length = 0;
+        if (!ReplaceHostInPlace(text, capacity, parts, decision.replacement, &new_length)) {
+            report.status = ReplaceStatus::TooLong;
+            return report;
+        }
+        report.new_length = new_length;
+        report.status = ReplaceStatus::Replaced;
+        return report;
+    }
+
+    /* Правило Template: шаблон и хвост прежнего адреса. */
+    size_t prefix_length = 0;
+    while (decision.replacement[prefix_length] != '\0') {
+        prefix_length++;
+    }
+    size_t tail_start = parts.length;
+    bool with_question = false;
+    if (decision.tail == PageTail::Query) {
+        size_t question = parts.authority_end;
+        while (question < parts.length && text[question] != '?') {
+            question++;
+        }
+        with_question = true;
+        tail_start = question < parts.length ? question + 1 : parts.length;
+    } else if (decision.tail == PageTail::PathQuery) {
+        size_t start = parts.authority_end;
+        while (start < parts.length && text[start] != '/' && text[start] != '?') {
+            start++;
+        }
+        tail_start = start;
+    }
+
+    const size_t head = prefix_length + (with_question ? 1 : 0);
+    const size_t tail_size = parts.length - tail_start;
+    if (prefix_length == 0 || head + tail_size + 1 > capacity) {
+        report.status = ReplaceStatus::TooLong;
+        return report;
+    }
+
+    /* Хвост перемещается так, чтобы копирование шаблона его не задело. */
+    const ptrdiff_t shift = static_cast<ptrdiff_t>(head) - static_cast<ptrdiff_t>(tail_start);
+    if (shift > 0) {
+        for (ptrdiff_t index = static_cast<ptrdiff_t>(tail_size) - 1; index >= 0; index--) {
+            text[head + index] = text[tail_start + index];
+        }
+    }
+    for (size_t index = 0; index < prefix_length; index++) {
+        text[index] = static_cast<uint8_t>(decision.replacement[index]);
+    }
+    if (with_question) {
+        text[prefix_length] = '?';
+    }
+    if (shift < 0 && tail_size > 0) {
+        for (size_t index = 0; index < tail_size; index++) {
+            text[head + index] = text[tail_start + index];
+        }
+    }
+
+    report.new_length = head + tail_size;
+    report.delta = static_cast<ptrdiff_t>(report.new_length) - static_cast<ptrdiff_t>(report.old_length);
+    text[report.new_length] = 0;
+    for (size_t index = report.new_length + 1; index < capacity; index++) {
+        text[index] = 0;
+    }
+    report.status = ReplaceStatus::Replaced;
+    return report;
+}
+
+/* Частный случай: только замена имени сервера, как в службе TLS. */
 inline ReplaceReport ReplacePageHost(uint8_t *data, size_t size, const Block &block, HostResolver resolver, void *context) {
     ReplaceReport report{ReplaceStatus::NotStorage, 0, 0, 0, 0};
     if (data == nullptr || block.layout != Layout::Ok || resolver == nullptr) {
@@ -302,37 +531,23 @@ inline ReplaceReport ReplacePageHost(uint8_t *data, size_t size, const Block &bl
 
     uint8_t *text = data + entry->offset;
     const size_t capacity = entry->size;
-    const size_t length = TextLength(text, capacity);
-    if (length >= capacity) {
-        report.status = ReplaceStatus::NoTerminator;
-        report.old_length = length;
-        report.capacity = capacity;
-        return report;
-    }
-    if (!IsScheme(text, length)) {
-        report.status = ReplaceStatus::NotAddress;
-        return report;
-    }
-
-    const size_t end = AuthorityEnd(text, length);
-    const size_t host_size = end - SchemeSize;
-    for (size_t index = SchemeSize; index < end; index++) {
-        if (!IsHostSymbol(static_cast<char>(text[index]))) {
-            report.status = ReplaceStatus::NotAddress;
-            return report;
-        }
-    }
-
-    report.old_length = length;
-    report.new_length = length;
+    report.old_length = TextLength(text, capacity);
     report.capacity = capacity;
+    if (report.old_length >= capacity) {
+        report.status = ReplaceStatus::NoTerminator;
+        return report;
+    }
 
-    const char *replacement = nullptr;
-    if (host_size == 0) {
+    PageParts parts{};
+    if (!ParsePageAddress(text, capacity, &parts) || parts.scheme_size != SchemeSize) {
         report.status = ReplaceStatus::NotAddress;
         return report;
     }
-    if (resolver(context, reinterpret_cast<const char *>(text + SchemeSize), host_size, &replacement) != HostRule::Replace) {
+
+    report.new_length = parts.length;
+    const char *replacement = nullptr;
+    const size_t host_size = parts.authority_end - parts.scheme_size;
+    if (resolver(context, reinterpret_cast<const char *>(text + parts.scheme_size), host_size, &replacement) != HostRule::Replace) {
         report.status = ReplaceStatus::Kept;
         return report;
     }
@@ -348,188 +563,34 @@ inline ReplaceReport ReplacePageHost(uint8_t *data, size_t size, const Block &bl
         return report;
     }
 
-    const ptrdiff_t delta = static_cast<ptrdiff_t>(replacement_length) - static_cast<ptrdiff_t>(host_size);
-    report.delta = delta;
-    const size_t tail = length - end + 1; /* Хвост от конца имени до нуля включительно. */
-    if (delta > 0) {
-        /* Свободно в записи после нуля. */
-        if (static_cast<ptrdiff_t>(capacity - length - 1) < delta) {
-            report.status = ReplaceStatus::TooLong;
-            return report;
-        }
-        for (ptrdiff_t index = static_cast<ptrdiff_t>(tail) - 1; index >= 0; index--) {
-            text[end + delta + index] = text[end + index];
-        }
-        for (size_t index = 0; index < replacement_length; index++) {
-            text[SchemeSize + index] = static_cast<uint8_t>(replacement[index]);
-        }
-    } else {
-        for (size_t index = 0; index < tail; index++) {
-            text[SchemeSize + replacement_length + index] = text[end + index];
-        }
-        for (size_t index = 0; index < replacement_length; index++) {
-            text[SchemeSize + index] = static_cast<uint8_t>(replacement[index]);
-        }
-        if (delta < 0) {
-            /* После нового нуля не должно остаться прежних знаков строки. */
-            const size_t stale = static_cast<size_t>(-delta);
-            for (size_t index = 0; index < stale; index++) {
-                text[length + delta + 1 + index] = 0;
-            }
-        }
+    size_t new_length = 0;
+    if (!ReplaceHostInPlace(text, capacity, parts, replacement, &new_length)) {
+        report.status = ReplaceStatus::TooLong;
+        return report;
     }
-
-    report.new_length = length + static_cast<size_t>(delta);
+    report.new_length = new_length;
+    report.delta = static_cast<ptrdiff_t>(new_length) - static_cast<ptrdiff_t>(report.old_length);
     report.status = ReplaceStatus::Replaced;
     return report;
 }
 
-/* Тип записи со списком разрешённых адресов: строка, по одному регулярному выражению на строку. */
-constexpr uint16_t WhitelistEntryType = 0xA;
-
-/* Вид апплета «общая страница» (WebShimKind_Web в открытом описании): для него описан список из блока. */
-constexpr uint32_t AppletKindWeb = 5;
-
-/* Размер записи списка, которую добавляет модуль: текст с нулём и запас нулей. В хранилище остаётся
-   меньше 0x1000 (размер записи в открытом описании), поэтому запись короче. */
-constexpr size_t WhitelistEntrySize = 2048;
-
-/* Наибольшая длина шаблона списка разрешённых адресов. */
-constexpr size_t WhitelistTextMax = 320;
-
-enum class AppendStatus : uint8_t {
-    NotStorage,     /* Блок не разобран как хранилище аргументов. */
-    AlreadyPresent, /* Запись этого типа уже есть: список задаёт вызывающий процесс, модуль его не меняет. */
-    TooLong,        /* Текст не помещается в запись. */
-    NoRoom,         /* В блоке нет места для записи. */
-    Appended,       /* Запись добавлена в конец списка, число записей в заголовке увеличено. */
-};
-
-struct AppendReport {
-    AppendStatus status;
-    size_t offset; /* Смещение заголовка новой записи от начала блока. */
-    size_t used;   /* Сколько байт блока занято до добавления. */
-    size_t count;  /* Число записей после добавления. */
-};
-
-/* Конец списка записей: смещение сразу за данными последней разобранной записи. */
-inline size_t EntriesEnd(const Block &block) {
-    size_t position = HeaderSize;
-    for (size_t index = 0; index < block.entry_count; index++) {
-        position = block.entries[index].offset + block.entries[index].size;
+/* Копирует начало адреса до знака вопроса: параметры запроса в журнал не попадают.
+   Возвращает число скопированных знаков, 0, если адрес пуст. */
+inline size_t CopyAddressHead(const uint8_t *text, size_t capacity, char *out, size_t out_size) {
+    if (out == nullptr || out_size == 0) {
+        return 0;
     }
-    return position;
-}
-
-/* Шаблон списка разрешённых адресов для одного имени сервера: адреса по схеме https с этим именем.
-   Точки в имени экранируются, чтобы знак точки не означал «любой знак». */
-inline bool BuildHostWhitelist(const char *host, size_t host_size, char *out, size_t out_size) {
-    static const char prefix[] = "^https://";
-    static const char suffix[] = "/.*";
-    if (out == nullptr || out_size == 0 || host == nullptr || host_size == 0) {
-        return false;
+    if (text == nullptr) {
+        out[0] = '\0';
+        return 0;
     }
-
     size_t length = 0;
-    const auto put = [&length, out, out_size](char symbol) {
-        if (length + 1 >= out_size) {
-            return false;
-        }
-        out[length++] = symbol;
-        return true;
-    };
-
-    for (size_t index = 0; index < sizeof(prefix) - 1; index++) {
-        if (!put(prefix[index])) {
-            return false;
-        }
-    }
-    for (size_t index = 0; index < host_size && host[index] != '\0'; index++) {
-        const char symbol = host[index];
-        if (!IsHostSymbol(symbol)) {
-            return false;
-        }
-        if (symbol == '.' && !put('\\')) {
-            return false;
-        }
-        if (!put(symbol)) {
-            return false;
-        }
-    }
-    for (size_t index = 0; index < sizeof(suffix) - 1; index++) {
-        if (!put(suffix[index])) {
-            return false;
-        }
-    }
-    out[length] = '\0';
-    return true;
-}
-
-/* Добавляет в конец списка записей новую запись с текстом и нулями до конца записи. Список
-   используется целиком, только если он разобран полностью. */
-inline AppendReport AppendTextEntry(uint8_t *data, size_t size, const Block &block, uint16_t type, const char *text, size_t entry_size) {
-    AppendReport report{AppendStatus::NotStorage, 0, 0, 0};
-    if (data == nullptr || block.layout != Layout::Ok || text == nullptr || entry_size < EntryHeaderSize || entry_size > 0xFFFF || size < HeaderSize) {
-        return report;
-    }
-
-    const size_t used = EntriesEnd(block);
-    report.used = used;
-    report.count = block.entry_count;
-    for (size_t index = 0; index < block.entry_count; index++) {
-        if (block.entries[index].type == type) {
-            report.status = AppendStatus::AlreadyPresent;
-            return report;
-        }
-    }
-
-    size_t length = 0;
-    while (text[length] != '\0') {
+    while (length + 1 < out_size && length < capacity && text[length] != 0 && text[length] != '?') {
+        out[length] = static_cast<char>(text[length]);
         length++;
     }
-    if (length + 1 > entry_size) {
-        report.status = AppendStatus::TooLong;
-        return report;
-    }
-    if (block.entry_count != block.declared_count || block.declared_count >= 0xFFFF || used > size || size - used < EntryHeaderSize + entry_size) {
-        report.status = AppendStatus::NoRoom;
-        return report;
-    }
-
-    const size_t header = used;
-    data[header] = static_cast<uint8_t>(type & 0xFF);
-    data[header + 1] = static_cast<uint8_t>(type >> 8);
-    data[header + 2] = static_cast<uint8_t>(entry_size & 0xFF);
-    data[header + 3] = static_cast<uint8_t>(entry_size >> 8);
-    for (size_t index = 4; index < EntryHeaderSize; index++) {
-        data[header + index] = 0;
-    }
-    for (size_t index = 0; index < entry_size; index++) {
-        data[header + EntryHeaderSize + index] = 0;
-    }
-    for (size_t index = 0; index <= length; index++) {
-        data[header + EntryHeaderSize + index] = static_cast<uint8_t>(text[index]);
-    }
-
-    const uint16_t count = static_cast<uint16_t>(block.declared_count + 1);
-    data[0] = static_cast<uint8_t>(count & 0xFF);
-    data[1] = static_cast<uint8_t>(count >> 8);
-
-    report.offset = header;
-    report.count = count;
-    report.status = AppendStatus::Appended;
-    return report;
-}
-
-/* Записывает вид апплета в заголовок блока. */
-inline bool SetAppletKind(uint8_t *data, size_t size, uint32_t kind) {
-    if (data == nullptr || size < HeaderSize) {
-        return false;
-    }
-    for (size_t index = 0; index < 4; index++) {
-        data[4 + index] = static_cast<uint8_t>((kind >> (8 * index)) & 0xFF);
-    }
-    return true;
+    out[length] = '\0';
+    return length;
 }
 
 /* Текстовый фрагмент блока: для карты блока, который не разбирается как хранилище аргументов. */

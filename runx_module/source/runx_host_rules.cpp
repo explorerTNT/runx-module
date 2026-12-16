@@ -55,6 +55,7 @@ constexpr const char * const LineTooLongReason   = "строка длиннее 
 constexpr const char * const NoSeparatorReason   = "нет знака =";
 constexpr const char * const EmptyNameReason     = "пустое имя";
 constexpr const char * const WildcardNameReason  = "новое имя не может начинаться с *.";
+constexpr const char * const WebTemplateReason  = "шаблон адреса страницы должен начинаться с http:// или https://";
 
 bool IsBlank(char c) {
     return c == ' ' || c == '\t';
@@ -93,7 +94,7 @@ void HostRules::Load() {
     util::SNPrintf(path, sizeof(path), "%s:/atmosphere/config/runx-module/deny.txt", ams::fs::impl::SdCardFileSystemMountName);
     this->LoadDenySuffixes(path);
 
-    LogLine("Правил замены: %u, дополнительных суффиксов блокировки: %u", static_cast<u32>(m_replace_rule_count), static_cast<u32>(m_deny_suffix_count));
+    LogLine("Правил замены: %u, правил адреса страницы: %u, дополнительных суффиксов блокировки: %u", static_cast<u32>(m_replace_rule_count), static_cast<u32>(m_web_rule_count), static_cast<u32>(m_deny_suffix_count));
 }
 
 void HostRules::LoadReplaceRules(const char *path) {
@@ -128,6 +129,76 @@ void HostRules::LoadReplaceRules(const char *path) {
         const char *skip_reason = line.is_too_long ? LineTooLongReason : this->AddReplaceRule(line.text);
         this->LogSkippedLine(path, line.number, skip_reason, std::addressof(limit_logged));
     }
+}
+
+/* Строка вида «web:имя=шаблон». Шаблон начинается с http:// или https://. Хвост «?*» означает строку
+   запроса прежнего адреса после знака вопроса, хвост «*» означает путь прежнего адреса со строкой запроса. */
+const char *HostRules::AddWebRule(char *text) {
+    char *entry = Trim(text);
+    if (*entry == '\0') {
+        return nullptr;
+    }
+
+    char *separator = std::strchr(entry, '=');
+    if (separator == nullptr) {
+        return NoSeparatorReason;
+    }
+
+    *separator = '\0';
+    char *original = Trim(entry);
+    char *replacement = Trim(separator + 1);
+
+    bool is_wildcard = false;
+    if (original[0] == '*' && original[1] == '.') {
+        is_wildcard = true;
+        original += 2;
+    }
+    if (*original == '\0' || *replacement == '\0') {
+        return EmptyNameReason;
+    }
+
+    web_arg::PageTail tail = web_arg::PageTail::None;
+    size_t length = util::Strlen(replacement);
+    if (length >= 2 && replacement[length - 1] == '*' && replacement[length - 2] == '?') {
+        replacement[length - 2] = '\0';
+        tail = web_arg::PageTail::Query;
+    } else if (length >= 1 && replacement[length - 1] == '*') {
+        replacement[length - 1] = '\0';
+        tail = web_arg::PageTail::PathQuery;
+    }
+    if (std::strncmp(replacement, "http://", 7) != 0 && std::strncmp(replacement, "https://", 8) != 0) {
+        return WebTemplateReason;
+    }
+    if (m_web_rule_count >= WebRuleCountMax) {
+        return RuleLimitReason;
+    }
+
+    WebRule &rule = m_web_rules[m_web_rule_count++];
+    util::Strlcpy(rule.original, original, static_cast<int>(sizeof(rule.original)));
+    util::Strlcpy(rule.replacement, replacement, static_cast<int>(sizeof(rule.replacement)));
+    rule.is_wildcard = is_wildcard;
+    rule.tail = tail;
+
+    return nullptr;
+}
+
+HostDecision HostRules::DecidePage(const char *host, size_t host_size, web_arg::PageTail *out_tail) const {
+    if (out_tail != nullptr) {
+        *out_tail = web_arg::PageTail::None;
+    }
+    host_size = TrimTrailingDots(host, host_size);
+    for (size_t i = 0; i < m_web_rule_count; i++) {
+        const WebRule &rule = m_web_rules[i];
+        const bool matches = rule.is_wildcard ? IsSubdomain(host, host_size, rule.original)
+                                              : IsSameHost(host, host_size, rule.original);
+        if (matches) {
+            if (out_tail != nullptr) {
+                *out_tail = rule.tail;
+            }
+            return HostDecision{HostDecisionType::Replace, rule.replacement, nullptr};
+        }
+    }
+    return HostDecision{HostDecisionType::Pass, nullptr, nullptr};
 }
 
 void HostRules::LoadDenySuffixes(const char *path) {
@@ -168,6 +239,11 @@ const char *HostRules::AddReplaceRule(char *text) {
     char *entry = Trim(text);
     if (*entry == '\0') {
         return nullptr;
+    }
+
+    /* Строка с префиксом «web:» задаёт адрес страницы в браузере консоли, а не замену имени в службе TLS. */
+    if (std::strncmp(entry, "web:", 4) == 0) {
+        return this->AddWebRule(entry + 4);
     }
 
     char *separator = std::strchr(entry, '=');

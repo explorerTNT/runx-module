@@ -16,13 +16,11 @@
 /* Проверка разборщика аргументов запуска веб-апплета обычным компилятором, без консоли.
    Запуск: tools/test-web-arg.sh */
 #include "../runx_module/source/runx_web_arg.hpp"
-#include "../runx_module/source/runx_web_applet_mode.hpp"
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 using namespace ams::runx::web_arg;
-using namespace ams::runx::web_applet_mode;
 using namespace ams::runx;
 
 static int failures = 0;
@@ -216,59 +214,62 @@ static void TestDiagnostics() {
     check(FindTextRuns(raw.data(), raw.size(), runs, 1) == 1 && FindTextRuns(nullptr, 8, runs, TextRunMax) == 0, "карта текста: предел числа фрагментов и нулевые данные");
 }
 
-static void TestWhitelist() {
-    using web_applet_mode::Mode;
-
-    char pattern[WhitelistTextMax];
-    check(BuildHostWhitelist("runx.91.199.147.209.sslip.io", std::strlen("runx.91.199.147.209.sslip.io"), pattern, sizeof(pattern))
-          && std::strcmp(pattern, "^https://runx\\.91\\.199\\.147\\.209\\.sslip\\.io/.*") == 0, "шаблон списка разрешённых адресов");
-    check(BuildHostWhitelist("a.b", 3, pattern, 13) == false && BuildHostWhitelist("a b", 3, pattern, sizeof(pattern)) == false, "шаблон не собирается из недопустимого имени или тесного буфера");
-
-    /* Запись добавляется в конец списка, число записей в заголовке растёт, хвост записи заполнен нулями. */
-    const char *url = "https://accounts.nintendo.com/connect/1.0.0/authorize?state=abc";
-    std::vector<uint8_t> b = MakeStorage(url, 96);
-    std::vector<uint8_t> larger(8192, 0);
-    std::memcpy(larger.data(), b.data(), b.size());
-    Block block = Parse(larger.data(), larger.size());
-    const size_t end = EntriesEnd(block);
-    check(end == b.size(), "конец списка записей");
-    AppendReport append = AppendTextEntry(larger.data(), larger.size(), block, WhitelistEntryType, "^https://a\\.b/.*", 64);
-    check(append.status == AppendStatus::Appended && append.offset == end && append.count == 3 && append.used == b.size(), "запись добавлена в конец списка");
-    const Block after = Parse(larger.data(), larger.size());
-    check(after.layout == Layout::Ok && after.entry_count == 3 && after.entries[2].type == WhitelistEntryType && after.entries[2].size == 64
-          && std::strcmp(reinterpret_cast<const char *>(larger.data() + after.entries[2].offset), "^https://a\\.b/.*") == 0, "новая запись читается разборщиком");
-    bool zeros = true;
-    const size_t text_end = after.entries[2].offset + std::strlen("^https://a\\.b/.*") + 1;
-    for (size_t index = text_end; index < after.entries[2].offset + 64; index++) {
-        zeros = zeros && larger[index] == 0;
+/* Правило адреса страницы: шаблон и хвост прежнего адреса. */
+static PageDecision ResolveTemplate(void *context, const char *host, size_t host_size) {
+    static_cast<void>(context);
+    static_cast<void>(host_size);
+    struct Item { const char *host; const char *template_text; PageTail tail; };
+    static const Item items[] = {
+        {"accounts.nintendo.com", "http://runx.google.com/search", PageTail::Query},
+        {"shop.example.test", "http://runx.example.test", PageTail::PathQuery},
+        {"fixed.example.test", "http://runx.example.test/landing", PageTail::None},
+    };
+    for (const Item &item : items) {
+        if (std::strlen(item.host) == host_size && std::memcmp(host, item.host, host_size) == 0) {
+            return PageDecision{true, PageRule::Template, item.tail, item.template_text};
+        }
     }
-    check(zeros && std::memcmp(larger.data() + 2, b.data() + 2, b.size() - 2) == 0, "прочие данные не изменились, хвост новой записи заполнен нулями");
-
-    /* Вторая запись того же типа не добавляется, как и запись в блок без места. */
-    append = AppendTextEntry(larger.data(), larger.size(), after, WhitelistEntryType, "^https://c/.*", 64);
-    check(append.status == AppendStatus::AlreadyPresent, "существующая запись не дублируется");
-    AppendReport tight = AppendTextEntry(larger.data(), b.size() + EntryHeaderSize + 10, block, WhitelistEntryType, "^https://a\\.b/.*", 64);
-    check(tight.status == AppendStatus::NoRoom, "запись не добавляется в блок без места");
-    tight = AppendTextEntry(larger.data(), larger.size(), block, WhitelistEntryType, "^https://a\\.b/.*", 8);
-    check(tight.status == AppendStatus::TooLong, "запись не добавляется, если текст длиннее записи");
-
-    /* Вид апплета меняется в заголовке. */
-    check(SetAppletKind(larger.data(), larger.size(), AppletKindWeb) && Parse(larger.data(), larger.size()).kind == AppletKindWeb, "вид апплета записан в заголовок");
-    check(!SetAppletKind(nullptr, 8, AppletKindWeb) && !SetAppletKind(larger.data(), 7, AppletKindWeb), "вид апплета не пишется в короткий блок");
+    return PageDecision{false, PageRule::Host, PageTail::None, nullptr};
 }
 
-static void TestModes() {
-    using web_applet_mode::Mode;
-    using web_applet_mode::Sequence;
+static void TestPageTemplate() {
+    const char *url = "https://accounts.nintendo.com/connect/1.0.0/authorize?client_id=abc&state=s";
+    std::vector<uint8_t> b = MakeStorage(url, 256);
+    ReplaceReport report = ReplacePageAddress(b.data(), b.size(), Parse(b.data(), b.size()), ResolveTemplate, nullptr);
+    check(report.status == ReplaceStatus::Replaced && std::strcmp(UrlOf(b), "http://runx.google.com/search?client_id=abc&state=s") == 0
+          && report.new_length == std::strlen("http://runx.google.com/search?client_id=abc&state=s"), "шаблон со строкой запроса");
+    check(SameAs(b, "http://runx.google.com/search?client_id=abc&state=s", 256), "шаблон: запись после строки заполнена нулями");
 
-    Sequence sequence{};
-    check(web_applet_mode::Parse("1 2", 3, &sequence) && sequence.count == 2 && sequence.modes[0] == Mode::Whitelist && sequence.modes[1] == Mode::WhitelistWebKind, "последовательность из двух режимов");
-    check(web_applet_mode::For(sequence, 0) == Mode::Whitelist && web_applet_mode::For(sequence, 1) == Mode::WhitelistWebKind && web_applet_mode::For(sequence, 7) == Mode::WhitelistWebKind, "режим по номеру запуска, после конца повторяется последний");
-    const std::string commented = "# комментарий\n2\n";
-    check(web_applet_mode::Parse(commented.data(), commented.size(), &sequence) && sequence.count == 1 && sequence.modes[0] == Mode::WhitelistWebKind, "комментарий и перевод строки");
-    check(web_applet_mode::Parse("", 0, &sequence) && sequence.count == 0 && web_applet_mode::For(sequence, 0) == Mode::ReplaceHost, "пустой файл: только замена имени");
-    check(!web_applet_mode::Parse("3", 1, &sequence) && !web_applet_mode::Parse("12", 2, &sequence) && !web_applet_mode::Parse("a", 1, &sequence)
-          && !web_applet_mode::Parse("1 2 0 1 2 0 1 2 0", 17, &sequence), "недопустимые последовательности не разбираются");
+    /* Без строки запроса знак вопроса ставится всё равно. */
+    std::vector<uint8_t> bare = MakeStorage("https://accounts.nintendo.com/authorize", 128);
+    report = ReplacePageAddress(bare.data(), bare.size(), Parse(bare.data(), bare.size()), ResolveTemplate, nullptr);
+    check(report.status == ReplaceStatus::Replaced && std::strcmp(UrlOf(bare), "http://runx.google.com/search?") == 0, "шаблон без строки запроса");
+
+    /* Хвост «*»: путь со строкой запроса, порт отбрасывается вместе с прежним именем. */
+    std::vector<uint8_t> shop = MakeStorage("https://shop.example.test:8443/ashigaru/page?a=1", 128);
+    report = ReplacePageAddress(shop.data(), shop.size(), Parse(shop.data(), shop.size()), ResolveTemplate, nullptr);
+    check(report.status == ReplaceStatus::Replaced && std::strcmp(UrlOf(shop), "http://runx.example.test/ashigaru/page?a=1") == 0, "шаблон с путём и строкой запроса");
+
+    /* Фиксированный шаблон, http в прежнем адресе, отказы. */
+    std::vector<uint8_t> fixed = MakeStorage("http://fixed.example.test/anything", 96);
+    report = ReplacePageAddress(fixed.data(), fixed.size(), Parse(fixed.data(), fixed.size()), ResolveTemplate, nullptr);
+    check(report.status == ReplaceStatus::Replaced && std::strcmp(UrlOf(fixed), "http://runx.example.test/landing") == 0, "фиксированный шаблон из адреса по http");
+    std::vector<uint8_t> tight = MakeStorage("http://fixed.example.test/a", 30);
+    std::vector<uint8_t> tight_original = tight;
+    report = ReplacePageAddress(tight.data(), tight.size(), Parse(tight.data(), tight.size()), ResolveTemplate, nullptr);
+    check(report.status == ReplaceStatus::TooLong && tight == tight_original, "шаблон не помещается: адрес прежний");
+    std::vector<uint8_t> other = MakeStorage("https://example.org/x?y=1", 64);
+    std::vector<uint8_t> other_original = other;
+    report = ReplacePageAddress(other.data(), other.size(), Parse(other.data(), other.size()), ResolveTemplate, nullptr);
+    check(report.status == ReplaceStatus::Kept && other == other_original, "правила нет: адрес прежний");
+    check(ReplacePageAddress(nullptr, 8, Parse(nullptr, 8), ResolveTemplate, nullptr).status == ReplaceStatus::NotStorage, "нулевой блок");
+
+    /* Начало адреса до знака вопроса для журнала. */
+    char head[AddressTextMax];
+    check(CopyAddressHead(reinterpret_cast<const uint8_t *>("http://runx.google.com/search?secret=1"), 64, head, sizeof(head)) == std::strlen("http://runx.google.com/search")
+          && std::strcmp(head, "http://runx.google.com/search") == 0, "адрес без параметров запроса");
+    check(CopyAddressHead(reinterpret_cast<const uint8_t *>("https://a.b/c"), 12, head, 8) == 7 && std::strcmp(head, "https:/") == 0, "длина описания ограничена");
+    check(CopyAddressHead(nullptr, 8, head, sizeof(head)) == 0 && head[0] == '\0', "нет адреса");
 }
 
 int main() {
@@ -309,9 +310,8 @@ int main() {
     TestReplacement();
     TestDiagnostics();
 
-    /* Список разрешённых адресов, вид апплета и последовательность режимов. */
-    TestWhitelist();
-    TestModes();
+    /* Адрес страницы по шаблону правила. */
+    TestPageTemplate();
 
     std::printf(failures == 0 ? "все проверки пройдены\n" : "ошибок: %d\n", failures);
     return failures == 0 ? 0 : 1;
