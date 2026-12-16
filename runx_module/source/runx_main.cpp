@@ -16,6 +16,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include "runx_activate_delay.hpp"
+#include "runx_applet_impl.hpp"
 #include "runx_device_cert.hpp"
 #include "runx_host_rules.hpp"
 #include "runx_lease_file.hpp"
@@ -129,12 +130,23 @@ namespace ssl::sf::impl {
 enum PortIndex {
     PortIndex_SslMitm,
     PortIndex_SslSystemMitm,
+    PortIndex_AppletMitm,
     PortIndex_Count,
 };
 
 /* Имена перехватываемых служб общие для всего модуля: они нужны и при запуске, и предохранителю. */
 using runx::MitmSslServiceName;
 using runx::MitmSslSystemServiceName;
+using runx::MitmAppletServiceName;
+
+/* Имя службы для строки журнала при приёме подключения. */
+constexpr const char *ServiceNameForPort(int port_index) {
+    switch (port_index) {
+        case PortIndex_SslSystemMitm: return "ssl:s";
+        case PortIndex_AppletMitm:    return "appletAE";
+        default:                      return "ssl";
+    }
+}
 
 /* Память менеджера пропорциональна этим числам, и вся она входит в общий лимит памяти системных процессов.
    Поэтому размеры рассчитаны на одну игру, а не с запасом на всю систему: с прежними значениями модуль
@@ -171,8 +183,7 @@ ServerManager g_server_manager_for_user;
 ServerManager g_server_manager_for_system;
 
 Result ServerManager::OnNeedsToAccept(int port_index, Server *server) {
-    const bool is_system = port_index == PortIndex_SslSystemMitm;
-    const char *service_name = is_system ? "ssl:s" : "ssl";
+    const char *service_name = ServiceNameForPort(port_index);
 
     /* Строка пишется до обращения к sm: по ней видно, что подключение дошло до модуля. */
     runx::LogLine("Подключение к службе %s принимается", service_name);
@@ -212,6 +223,14 @@ Result ServerManager::OnNeedsToAccept(int port_index, Server *server) {
             server,
             ams::sf::CreateSharedObjectEmplaced<ISslServiceForSystem,
                                                 SslServiceForSystemImpl>(
+                decltype(forward_service)(forward_service), client_info),
+            forward_service));
+    case PortIndex_AppletMitm:
+        runx::LogLine("Процесс %016lx подключился к службе appletAE", static_cast<unsigned long>(client_info.program_id.value));
+        R_RETURN(this->AcceptMitmImpl(
+            server,
+            ams::sf::CreateSharedObjectEmplaced<ams::runx::applet::sf::IAppletProxiesService,
+                                                ams::runx::applet::sf::impl::AppletProxiesServiceImpl>(
                 decltype(forward_service)(forward_service), client_info),
             forward_service));
         AMS_UNREACHABLE_DEFAULT_CASE();
@@ -624,6 +643,32 @@ void Main() {
         /* Перехват ssl уже работает, поэтому модуль продолжает обслуживать его один. */
         runx::LogLine("Не удалось зарегистрировать перехват ssl:s: ошибка %u-%u. Модуль работает только с ssl",
                       static_cast<unsigned>(system_result.GetModule()), static_cast<unsigned>(system_result.GetDescription()));
+    }
+
+    /* Перехват службы appletAE для веб-апплета включается только флагом web-applet.flag: без флага модуль
+       не задаёт диспетчеру служб ни одного лишнего вопроса, домашнее меню и остальные апплеты работают
+       как без модуля. Регистрируется до запуска обслуживания, как и перехват ssl. Неудача не мешает
+       перехвату ssl: данные запуска веб-апплета просто не разбираются. */
+    bool has_applet_mitm = false;
+    if (HasConfigFlag("web-applet.flag")) {
+        bool service_registered = false;
+        const Result has_result = sm::HasService(std::addressof(service_registered), MitmAppletServiceName);
+        if (R_FAILED(has_result) || !service_registered) {
+            runx::LogLine("Флаг web-applet.flag найден, но служба appletAE не зарегистрирована в sm (ошибка %u-%u). Перехват для веб-апплета не ставится",
+                          static_cast<unsigned>(has_result.GetModule()), static_cast<unsigned>(has_result.GetDescription()));
+        } else {
+            const Result applet_result = g_server_manager_for_user.RegisterMitmServer<ams::runx::applet::sf::impl::AppletProxiesServiceImpl>(
+                PortIndex_AppletMitm, MitmAppletServiceName);
+            has_applet_mitm = R_SUCCEEDED(applet_result);
+            if (R_FAILED(applet_result)) {
+                runx::LogLine("Не удалось зарегистрировать перехват appletAE: ошибка %u-%u. Данные запуска веб-апплета не разбираются",
+                              static_cast<unsigned>(applet_result.GetModule()), static_cast<unsigned>(applet_result.GetDescription()));
+            }
+        }
+
+        if (has_applet_mitm) {
+            runx::LogLine("Флаг web-applet.flag: служба appletAE перехватывается для веб-апплета, данные запуска разбираются для журнала, ничего не заменяется");
+        }
     }
 
     /* Обслуживание запускается сразу после регистрации. Вопросы диспетчера служб до этого момента

@@ -22,6 +22,9 @@ namespace ams::runx {
     constexpr inline sm::ServiceName MitmSslServiceName       = sm::ServiceName::Encode("ssl");
     constexpr inline sm::ServiceName MitmSslSystemServiceName = sm::ServiceName::Encode("ssl:s");
 
+    /* Служба менеджера апплетов: перехватывается только для веб-апплета и только по флагу web-applet.flag. */
+    constexpr inline sm::ServiceName MitmAppletServiceName     = sm::ServiceName::Encode("appletAE");
+
     /* Служба ssl:s появилась в системном ПО 15.0.0, на более старых версиях её нет. */
     bool HasSystemMitmService();
 
