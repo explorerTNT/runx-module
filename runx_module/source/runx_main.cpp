@@ -24,6 +24,7 @@
 #include "runx_log.hpp"
 #include "runx_mitm_guard.hpp"
 #include "runx_process_filter.hpp"
+#include "runx_sf_guard.hpp"
 #include "runx_ssl_for_system_service_impl.hpp"
 #include "runx_ssl_service_impl.hpp"
 #include <runx_version.h>
@@ -158,9 +159,10 @@ struct ServerOptions {
        При нулевом размере библиотека буферы не выделяет, а клиенты передают данные напрямую. */
     static constexpr size_t PointerBufferSize = 0;
 
-    /* Домены и их объекты заводятся на сеансы и контексты соединений игры. */
+    /* Домены и их объекты заводятся на сеансы и контексты соединений игры. Число объектов общее с проверкой
+       обёртки апплета (runx_server_limits.hpp): объект настоящей службы ставится в домен под своим номером. */
     static constexpr size_t MaxDomains = 0x10;
-    static constexpr size_t MaxDomainObjects = 0x100;
+    static constexpr size_t MaxDomainObjects = runx::DomainObjectsMax;
     static constexpr bool CanDeferInvokeRequest = false;
     static constexpr bool CanManageMitmServers = true;
 };
@@ -173,11 +175,106 @@ struct ServerOptions {
 constexpr size_t MaxSessionsPerManager = 32;
 static_assert(PortIndex_Count + MaxSessionsPerManager <= 64, "Предел числа сеансов менеджера в библиотеке");
 
+/* Сеанс в списке ожидания помечен этим значением. Перечисление меток закрыто в базовом классе библиотеки,
+   значение сверено с ним по исходникам (UserDataTag::Session). */
+constexpr uintptr_t SessionHolderTag = 2;
+
+void LogUnansweredRequest();
+
 class ServerManager final
     : public ams::sf::hipc::ServerManager<PortIndex_Count, ServerOptions, MaxSessionsPerManager> {
   private:
     virtual Result OnNeedsToAccept(int port_index, Server *server) override;
+  public:
+    void LoopProcessSafely();
 };
+
+/* Цикл обслуживания, который не завершает процесс на ошибке обработки запроса. Штатный цикл библиотеки
+   любую ошибку превращает в аварийное завершение модуля, а после него диспетчер служб запускает модуль
+   заново, и все подключённые клиенты теряют сеансы. Здесь ошибка на сеансе закрывает только этот сеанс:
+   его клиент получает «сеанс закрыт», остальные клиенты работают. Ошибки приёма подключения, как и раньше,
+   завершают модуль: не принятый сеанс перехвата иначе остался бы ждать клиента бесконечно. */
+void ServerManager::LoopProcessSafely() {
+    while (auto *holder = this->WaitSignaled()) {
+        const bool is_session = os::GetMultiWaitHolderUserData(holder) == SessionHolderTag;
+        const Result result   = this->Process(holder);
+
+        if (R_FAILED(result)) {
+            if (!is_session) {
+                R_ABORT_UNLESS(result);
+            }
+
+            runx::LogLine("Сеанс закрыт: библиотека не обработала запрос, ошибка %u-%u",
+                          static_cast<unsigned>(result.GetModule()), static_cast<unsigned>(result.GetDescription()));
+            this->CloseSessionImpl(static_cast<ams::sf::hipc::ServerSession *>(holder));
+            continue;
+        }
+
+        if (is_session) {
+            LogUnansweredRequest();
+        }
+    }
+}
+
+/* Библиотека закрывает сеанс без ответа, когда запрос не разобран: он не совпал с описанием команды или
+   его не удалось передать настоящей службе. Сама библиотека причину никуда не передаёт, но запрос остаётся
+   в буфере потока, и по нему видно, что прислал клиент. Пишутся только служебные поля: команда, объект
+   домена, буферы, дескрипторы. Данные запроса не пишутся. */
+void LogUnansweredRequest() {
+    const ams::sf::cmif::PointerAndSize message(ams::sf::hipc::GetMessageBufferOnTls(), ams::sf::hipc::TlsMessageBufferSize);
+    const auto *header = static_cast<const ::HipcHeader *>(message.GetPointer());
+
+    /* После ответа в буфере лежит ответ с заголовком SFCO; после закрытия сеанса клиентом: пустой заголовок
+       или команда закрытия. Не разобранный запрос остаётся на месте. */
+    switch (header->type) {
+        case ::CmifCommandType_Request:
+        case ::CmifCommandType_RequestWithContext:
+        case ::CmifCommandType_Control:
+        case ::CmifCommandType_ControlWithContext:
+            break;
+        default:
+            return;
+    }
+
+    const ::HipcParsedRequest request = ::hipcParseRequest(message.GetPointer());
+
+    /* Данные расположены так же, как при разборе в библиотеке. */
+    const uintptr_t end   = message.GetAddress() + message.GetSize();
+    const uintptr_t words = reinterpret_cast<uintptr_t>(request.data.data_words);
+    const size_t raw_size = request.meta.num_data_words * sizeof(u32);
+    if (raw_size < 0x10 || words + raw_size > end) {
+        return;
+    }
+
+    const uintptr_t raw = util::AlignUp(words, 0x10);
+    const auto Read32 = [](uintptr_t address) -> u32 {
+        u32 value;
+        std::memcpy(std::addressof(value), reinterpret_cast<const void *>(address), sizeof(value));
+        return value;
+    };
+
+    /* Заголовок запроса CMIF: на сеансе-домене перед ним стоит заголовок сообщения домена. */
+    constexpr u32 CmifInHeaderMagic = util::FourCC<'S', 'F', 'C', 'I'>::Code;
+    const bool is_domain = raw + 0x20 <= end && Read32(raw + 0x10) == CmifInHeaderMagic;
+    const uintptr_t cmif = is_domain ? raw + 0x10 : raw;
+    if (Read32(cmif) != CmifInHeaderMagic) {
+        return;
+    }
+
+    /* Закрытие объекта домена библиотека подтверждает самим запросом: заголовка ответа нет, сеанс жив. */
+    if (is_domain && (Read32(raw) & 0xFF) == ::CmifDomainRequestType_Close) {
+        return;
+    }
+
+    char shape[0x180];
+    char buffers[0x180];
+    runx::sf::impl::DescribeRequestShape(shape, sizeof(shape), request);
+    runx::sf::impl::DescribeRequestBuffers(buffers, sizeof(buffers), request);
+
+    runx::LogLine("Сеанс закрыт без ответа: библиотека не разобрала запрос. Команда %u, объект домена %u. %s%s%s",
+                  static_cast<unsigned>(Read32(cmif + 8)), is_domain ? static_cast<unsigned>(Read32(raw + 4)) : 0,
+                  shape, buffers[0] != '\0' ? " Буферы запроса: " : "", buffers);
+}
 
 ServerManager g_server_manager_for_user;
 ServerManager g_server_manager_for_system;
@@ -227,12 +324,19 @@ Result ServerManager::OnNeedsToAccept(int port_index, Server *server) {
             forward_service));
     case PortIndex_AppletMitm:
         runx::LogLine("Процесс %016lx подключился к службе appletAE", static_cast<unsigned long>(client_info.program_id.value));
-        R_RETURN(this->AcceptMitmImpl(
-            server,
-            ams::sf::CreateSharedObjectEmplaced<ams::runx::applet::sf::IAppletProxiesService,
-                                                ams::runx::applet::sf::impl::AppletProxiesServiceImpl>(
-                decltype(forward_service)(forward_service), client_info),
-            forward_service));
+        {
+            const Result accept_result = this->AcceptMitmImpl(
+                server,
+                ams::sf::CreateSharedObjectEmplaced<ams::runx::applet::sf::IAppletProxiesService,
+                                                    ams::runx::applet::sf::impl::AppletProxiesServiceImpl>(
+                    decltype(forward_service)(forward_service), client_info),
+                forward_service);
+            if (R_SUCCEEDED(accept_result)) {
+                runx::LogLine("Сеанс службы appletAE зарегистрирован: запросы процесса %016lx принимает модуль",
+                              static_cast<unsigned long>(client_info.program_id.value));
+            }
+            R_RETURN(accept_result);
+        }
         AMS_UNREACHABLE_DEFAULT_CASE();
     }
 }
@@ -248,12 +352,12 @@ os::ThreadType g_extra_threads[NumExtraThreads];
 
 void LoopServerThreadForUser(void *) {
     /* Бесконечно обслуживаем службу для приложений. */
-    g_server_manager_for_user.LoopProcess();
+    g_server_manager_for_user.LoopProcessSafely();
 }
 
 void LoopServerThreadForSystem(void *) {
     /* Бесконечно обслуживаем системную службу. */
-    g_server_manager_for_system.LoopProcess();
+    g_server_manager_for_system.LoopProcessSafely();
 }
 
 /* Создаёт дополнительные потоки обслуживания, не запуская их. Вызывается до регистрации перехвата:

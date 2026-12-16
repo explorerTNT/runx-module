@@ -30,6 +30,17 @@ Result runxAppletOpenLibraryAppletProxy_sfMitm(Service *s, u64 reserved, u64 cli
                                  .out_num_objects = 1, .out_objects = out);
 }
 
+Result runxAppletOpenLibraryAppletProxyWithoutAttribute_sfMitm(Service *s, u64 reserved, u64 client_pid, Handle process_handle, Service *out) {
+    const struct {
+        u64 reserved;
+    } in = {reserved};
+
+    return serviceMitmDispatchIn(s, 201, in, .in_send_pid = true,
+                                 .override_pid = client_pid,
+                                 .in_num_handles = 1, .in_handles = {process_handle},
+                                 .out_num_objects = 1, .out_objects = out);
+}
+
 Result runxAppletOpenLibraryAppletSelfAccessor_sfMitm(Service *s, Service *out) {
     return serviceMitmDispatch(s, 20, .out_num_objects = 1, .out_objects = out);
 }
@@ -60,7 +71,7 @@ Result runxStorageWrite_sfMitm(Service *s, s64 offset, const void *buffer, size_
     } in = {offset};
 
     return serviceMitmDispatchIn(s, 10, in,
-                                 .buffer_attrs = {SfBufferAttr_In | SfBufferAttr_HipcPointer},
+                                 .buffer_attrs = {SfBufferAttr_In | SfBufferAttr_HipcMapAlias},
                                  .buffers = {{buffer, size}});
 }
 
@@ -70,6 +81,6 @@ Result runxStorageRead_sfMitm(Service *s, s64 offset, void *buffer, size_t size)
     } in = {offset};
 
     return serviceMitmDispatchIn(s, 11, in,
-                                 .buffer_attrs = {SfBufferAttr_Out | SfBufferAttr_HipcPointer},
+                                 .buffer_attrs = {SfBufferAttr_Out | SfBufferAttr_HipcMapAlias},
                                  .buffers = {{buffer, size}});
 }

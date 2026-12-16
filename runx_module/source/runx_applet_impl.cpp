@@ -39,6 +39,9 @@ const char *LayoutName(runx::web_arg::Layout layout) {
     }
 }
 
+/* Размер структуры атрибута апплета по открытому описанию. */
+constexpr size_t AppletAttributeSize = 0x80;
+
 void LogStorage(u64 program_id, StorageOrigin origin, const u8 *data, size_t size) {
     const auto pid = static_cast<unsigned long>(program_id);
     const auto bytes = static_cast<unsigned>(size);
@@ -93,7 +96,7 @@ Result StorageAccessorImpl::GetSize(ams::sf::Out<s64> out) {
     R_RETURN(runxStorageGetSize_sfMitm(m_forward_service.get(), out.GetPointer()));
 }
 
-Result StorageAccessorImpl::Write(s64 offset, const ams::sf::InPointerBuffer &buffer) {
+Result StorageAccessorImpl::Write(s64 offset, const ams::sf::InAutoSelectBuffer &buffer) {
     RUNX_TRACE("доступ к блоку", "Write");
 
     /* После записи копия устарела: следующие чтения идут настоящей службе. */
@@ -103,8 +106,14 @@ Result StorageAccessorImpl::Write(s64 offset, const ams::sf::InPointerBuffer &bu
     R_RETURN(runxStorageWrite_sfMitm(m_forward_service.get(), offset, buffer.GetPointer(), buffer.GetSize()));
 }
 
-Result StorageAccessorImpl::Read(s64 offset, const ams::sf::OutPointerBuffer &buffer) {
+Result StorageAccessorImpl::Read(s64 offset, const ams::sf::OutAutoSelectBuffer &buffer) {
     RUNX_TRACE("доступ к блоку", "Read");
+
+    /* Запрос с буфером вида «указатель» модулю не подать: буфер сеанса нулевой. Пустой буфер нечем
+       заполнять. В обоих случаях запрос передаётся настоящей службе без обработки. */
+    if (buffer.GetPointer() == nullptr || buffer.GetSize() == 0) {
+        R_RETURN(sm::mitm::ResultShouldForwardToSession());
+    }
 
     /* Чтение из копии. Выход за её границы передаётся настоящей службе: она вернёт свой отказ. */
     if (m_snapshot) {
@@ -155,12 +164,9 @@ Result StorageImpl::Open(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::
     }
     R_TRY(open_result);
 
-    const ams::sf::cmif::DomainObjectId target_object_id{serviceGetObjectId(std::addressof(out_tmp))};
-
-    out.SetValue(
-        ams::sf::CreateSharedObjectEmplaced<IStorageAccessor, StorageAccessorImpl>(
-            std::make_unique<::Service>(out_tmp), m_client_info, m_origin),
-        target_object_id);
+    if (!EmplaceWrappedObject<IStorageAccessor, StorageAccessorImpl>(out, std::addressof(out_tmp), m_client_info, m_origin)) {
+        R_RETURN(sm::mitm::ResultShouldForwardToSession());
+    }
 
     R_SUCCEED();
 }
@@ -195,12 +201,9 @@ Result LibraryAppletSelfAccessorImpl::PopStorage(ams::sf::Out<ams::sf::SharedPoi
     ams::runx::LogLine("Процесс %016lx: получен %s блок данных апплета, содержимое будет разобрано при первом чтении",
                        static_cast<unsigned long>(m_client_info.program_id.value), StorageOriginName(origin));
 
-    const ams::sf::cmif::DomainObjectId target_object_id{serviceGetObjectId(std::addressof(out_tmp))};
-
-    out.SetValue(
-        ams::sf::CreateSharedObjectEmplaced<IStorage, StorageImpl>(
-            std::make_unique<::Service>(out_tmp), m_client_info, origin),
-        target_object_id);
+    if (!EmplaceWrappedObject<IStorage, StorageImpl>(out, std::addressof(out_tmp), m_client_info, origin)) {
+        R_RETURN(sm::mitm::ResultShouldForwardToSession());
+    }
 
     R_SUCCEED();
 }
@@ -217,12 +220,9 @@ Result LibraryAppletProxyImpl::OpenLibraryAppletSelfAccessor(ams::sf::Out<ams::s
     }
     R_TRY(open_result);
 
-    const ams::sf::cmif::DomainObjectId target_object_id{serviceGetObjectId(std::addressof(out_tmp))};
-
-    out.SetValue(
-        ams::sf::CreateSharedObjectEmplaced<ILibraryAppletSelfAccessor, LibraryAppletSelfAccessorImpl>(
-            std::make_unique<::Service>(out_tmp), m_client_info),
-        target_object_id);
+    if (!EmplaceWrappedObject<ILibraryAppletSelfAccessor, LibraryAppletSelfAccessorImpl>(out, std::addressof(out_tmp), m_client_info)) {
+        R_RETURN(sm::mitm::ResultShouldForwardToSession());
+    }
 
     R_SUCCEED();
 }
@@ -230,24 +230,50 @@ Result LibraryAppletProxyImpl::OpenLibraryAppletSelfAccessor(ams::sf::Out<ams::s
 Result AppletProxiesServiceImpl::OpenLibraryAppletProxy(u64 reserved, const ams::sf::ClientProcessId &client_pid, ams::sf::CopyHandle &&process_handle, const ams::sf::InBuffer &attribute, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletProxy>> out) {
     RUNX_TRACE("служба appletAE", "OpenLibraryAppletProxy");
 
-    Service out_tmp;
-    const Result open_result = runxAppletOpenLibraryAppletProxy_sfMitm(m_forward_service.get(), reserved, static_cast<u64>(client_pid.GetValue()), process_handle.GetOsHandle(), attribute.GetPointer(), attribute.GetSize(), std::addressof(out_tmp));
-    if (R_FAILED(open_result)) {
-        ams::runx::LogLine("Процесс %016lx: настоящая служба не открыла прокси апплета, ошибка %u-%u",
-                           static_cast<unsigned long>(m_client_info.program_id.value),
-                           static_cast<unsigned>(open_result.GetModule()), static_cast<unsigned>(open_result.GetDescription()));
+    /* Атрибут апплета уходит настоящей службе, только если клиент его прислал. Если настоящая служба
+       отказала, запрос повторяется другим видом: в открытых данных расходится, обязателен ли атрибут.
+       Отказ ничего не создаёт у настоящей службы, поэтому повтор ничего не портит. */
+    const auto pid                  = static_cast<unsigned long>(m_client_info.program_id.value);
+    const u64 client_process_id     = static_cast<u64>(client_pid.GetValue());
+    const Handle process            = process_handle.GetOsHandle();
+    const bool has_attribute        = attribute.GetPointer() != nullptr && attribute.GetSize() != 0;
+
+    ::Service proxy;
+    Result open_result;
+    if (has_attribute) {
+        open_result = runxAppletOpenLibraryAppletProxy_sfMitm(m_forward_service.get(), reserved, client_process_id, process,
+                                                              attribute.GetPointer(), attribute.GetSize(), std::addressof(proxy));
+        if (R_FAILED(open_result)) {
+            ams::runx::LogLine("Процесс %016lx: настоящая служба не открыла прокси апплета с атрибутом апплета, ошибка %u-%u. Повтор без атрибута",
+                               pid, static_cast<unsigned>(open_result.GetModule()), static_cast<unsigned>(open_result.GetDescription()));
+            open_result = runxAppletOpenLibraryAppletProxyWithoutAttribute_sfMitm(m_forward_service.get(), reserved, client_process_id, process, std::addressof(proxy));
+        }
+    } else {
+        open_result = runxAppletOpenLibraryAppletProxyWithoutAttribute_sfMitm(m_forward_service.get(), reserved, client_process_id, process, std::addressof(proxy));
+        if (R_FAILED(open_result)) {
+            ams::runx::LogLine("Процесс %016lx: настоящая служба не открыла прокси апплета без атрибута апплета, ошибка %u-%u. Повтор с нулевым атрибутом",
+                               pid, static_cast<unsigned>(open_result.GetModule()), static_cast<unsigned>(open_result.GetDescription()));
+
+            /* Атрибут апплета по открытому описанию: структура 128 байт. Нулевой атрибут соответствует
+               старой команде 200, которая подаёт нули. */
+            u8 zero_attribute[AppletAttributeSize] = {};
+            open_result = runxAppletOpenLibraryAppletProxy_sfMitm(m_forward_service.get(), reserved, client_process_id, process,
+                                                                  zero_attribute, sizeof(zero_attribute), std::addressof(proxy));
+        }
     }
-    R_TRY(open_result);
 
-    ams::runx::LogLine("Процесс %016lx: открыт прокси библиотечного апплета, данные запуска разбираются для журнала",
-                       static_cast<unsigned long>(m_client_info.program_id.value));
+    if (R_FAILED(open_result)) {
+        ams::runx::LogLine("Процесс %016lx: настоящая служба не открыла прокси апплета ни с атрибутом, ни без него, ошибка %u-%u",
+                           pid, static_cast<unsigned>(open_result.GetModule()), static_cast<unsigned>(open_result.GetDescription()));
+        R_RETURN(open_result);
+    }
 
-    const ams::sf::cmif::DomainObjectId target_object_id{serviceGetObjectId(std::addressof(out_tmp))};
+    ams::runx::LogLine("Процесс %016lx: открыт прокси библиотечного апплета (запрос %s атрибута апплета), данные запуска разбираются для журнала",
+                       pid, has_attribute ? "с буфером" : "без буфера");
 
-    out.SetValue(
-        ams::sf::CreateSharedObjectEmplaced<ILibraryAppletProxy, LibraryAppletProxyImpl>(
-            std::make_unique<::Service>(out_tmp), m_client_info),
-        target_object_id);
+    if (!EmplaceWrappedObject<ILibraryAppletProxy, LibraryAppletProxyImpl>(out, std::addressof(proxy), m_client_info)) {
+        R_RETURN(sm::mitm::ResultShouldForwardToSession());
+    }
 
     R_SUCCEED();
 }

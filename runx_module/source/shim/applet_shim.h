@@ -28,6 +28,9 @@ extern "C" {
 Result runxAppletOpenLibraryAppletProxy_sfMitm(Service *s, u64 reserved, u64 client_pid, Handle process_handle,
                                                const void *attribute, size_t attribute_size, Service *out);
 
+/* Та же команда без атрибута апплета: так её подают программы текущих версий системы. */
+Result runxAppletOpenLibraryAppletProxyWithoutAttribute_sfMitm(Service *s, u64 reserved, u64 client_pid, Handle process_handle, Service *out);
+
 /* Прокси библиотечного апплета, команда 20: открывает собственный доступ апплета. */
 Result runxAppletOpenLibraryAppletSelfAccessor_sfMitm(Service *s, Service *out);
 
@@ -39,7 +42,8 @@ Result runxAppletPopExtraStorage_sfMitm(Service *s, Service *out);
 /* Блок данных, команда 0: открыть доступ к содержимому. */
 Result runxStorageOpen_sfMitm(Service *s, Service *out);
 
-/* Доступ к блоку: размер, запись, чтение. Команды 0, 10 и 11. */
+/* Доступ к блоку: размер, запись, чтение. Команды 0, 10 и 11. Буфер записи и чтения передаётся отображаемым:
+   настоящая служба объявляет нулевой размер буфера типа «указатель» и такие буферы не принимает. */
 Result runxStorageGetSize_sfMitm(Service *s, s64 *size);
 Result runxStorageWrite_sfMitm(Service *s, s64 offset, const void *buffer, size_t size);
 Result runxStorageRead_sfMitm(Service *s, s64 offset, void *buffer, size_t size);

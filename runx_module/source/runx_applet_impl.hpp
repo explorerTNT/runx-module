@@ -5,10 +5,10 @@
  * under the terms of the GNU General Public License, version 2, as
  * published by the Free Software Foundation.
  *
- * This program is distributed in the hope that it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
- * more details.
+ * This program is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
@@ -16,41 +16,53 @@
 #pragma once
 #include <stratosphere.hpp>
 #include "runx_log.hpp"
+#include "runx_server_limits.hpp"
+#include "runx_sf_guard.hpp"
 #include "runx_web_arg.hpp"
 
 /* Перехват службы appletAE для веб-апплета. Модуль оборачивает только цепочку, по которой апплет
    получает данные запуска: прокси апплета, собственный доступ, блок данных и чтение его содержимого.
    Остальные команды и объекты библиотека передаёт настоящей службе без изменений.
-   Интерфейсы и номера команд по открытому описанию служб менеджера апплетов. */
+   Интерфейсы и номера команд по открытому описанию служб менеджера апплетов.
+   Каждая команда защищена (runx_sf_guard.hpp): запрос, который не подходит под объявление, передаётся
+   настоящей службе без обработки, а его служебные поля пишутся в журнал. Ошибка в объявлении команды
+   поэтому не может закрыть сеанс апплета. */
+
+#pragma push_macro("AMS_SF_IMPL_DEFINE_INTERFACE_SERVICE_COMMAND_META_HOLDER")
+#undef AMS_SF_IMPL_DEFINE_INTERFACE_SERVICE_COMMAND_META_HOLDER
+#define AMS_SF_IMPL_DEFINE_INTERFACE_SERVICE_COMMAND_META_HOLDER RUNX_SF_GUARDED_SERVICE_COMMAND_META_HOLDER
 
 #define AMS_INTERFACE_ISTORAGEACCESSOR_INFO(C, H) \
     AMS_SF_METHOD_INFO(C, H, 0, Result, GetSize, (ams::sf::Out<s64> out), (out)) \
-    AMS_SF_METHOD_INFO(C, H, 10, Result, Write, (s64 offset, const ams::sf::InPointerBuffer &buffer), (offset, buffer)) \
-    AMS_SF_METHOD_INFO(C, H, 11, Result, Read, (s64 offset, const ams::sf::OutPointerBuffer &buffer), (offset, buffer))
+    AMS_SF_METHOD_INFO(C, H, 10, Result, Write, (s64 offset, const ams::sf::InAutoSelectBuffer &buffer), (offset, buffer)) \
+    AMS_SF_METHOD_INFO(C, H, 11, Result, Read, (s64 offset, const ams::sf::OutAutoSelectBuffer &buffer), (offset, buffer))
 
-AMS_SF_DEFINE_INTERFACE(ams::runx::applet::sf, IStorageAccessor, AMS_INTERFACE_ISTORAGEACCESSOR_INFO, 0x5258A005)
+AMS_SF_DEFINE_MITM_INTERFACE(ams::runx::applet::sf, IStorageAccessor, AMS_INTERFACE_ISTORAGEACCESSOR_INFO, 0x5258A005)
 
 #define AMS_INTERFACE_ISTORAGE_INFO(C, H) \
     AMS_SF_METHOD_INFO(C, H, 0, Result, Open, (ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorageAccessor>> out), (out))
 
-AMS_SF_DEFINE_INTERFACE(ams::runx::applet::sf, IStorage, AMS_INTERFACE_ISTORAGE_INFO, 0x5258A004)
+AMS_SF_DEFINE_MITM_INTERFACE(ams::runx::applet::sf, IStorage, AMS_INTERFACE_ISTORAGE_INFO, 0x5258A004)
 
 #define AMS_INTERFACE_ILIBRARYAPPLETSELFACCESSOR_INFO(C, H) \
     AMS_SF_METHOD_INFO(C, H, 0, Result, PopInData, (ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out), (out)) \
     AMS_SF_METHOD_INFO(C, H, 2, Result, PopInteractiveInData, (ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out), (out)) \
     AMS_SF_METHOD_INFO(C, H, 17, Result, PopExtraStorage, (ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out), (out))
 
-AMS_SF_DEFINE_INTERFACE(ams::runx::applet::sf, ILibraryAppletSelfAccessor, AMS_INTERFACE_ILIBRARYAPPLETSELFACCESSOR_INFO, 0x5258A003)
+AMS_SF_DEFINE_MITM_INTERFACE(ams::runx::applet::sf, ILibraryAppletSelfAccessor, AMS_INTERFACE_ILIBRARYAPPLETSELFACCESSOR_INFO, 0x5258A003)
 
 #define AMS_INTERFACE_ILIBRARYAPPLETPROXY_INFO(C, H) \
     AMS_SF_METHOD_INFO(C, H, 20, Result, OpenLibraryAppletSelfAccessor, (ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletSelfAccessor>> out), (out))
 
-AMS_SF_DEFINE_INTERFACE(ams::runx::applet::sf, ILibraryAppletProxy, AMS_INTERFACE_ILIBRARYAPPLETPROXY_INFO, 0x5258A002)
+AMS_SF_DEFINE_MITM_INTERFACE(ams::runx::applet::sf, ILibraryAppletProxy, AMS_INTERFACE_ILIBRARYAPPLETPROXY_INFO, 0x5258A002)
 
 #define AMS_INTERFACE_IAPPLETPROXIESSERVICE_INFO(C, H) \
     AMS_SF_METHOD_INFO(C, H, 201, Result, OpenLibraryAppletProxy, (u64 reserved, const ams::sf::ClientProcessId &client_pid, ams::sf::CopyHandle &&process_handle, const ams::sf::InBuffer &attribute, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletProxy>> out), (reserved, client_pid, std::move(process_handle), attribute, out))
 
 AMS_SF_DEFINE_MITM_INTERFACE(ams::runx::applet::sf, IAppletProxiesService, AMS_INTERFACE_IAPPLETPROXIESSERVICE_INFO, 0x5258A001)
+
+/* Дальше описания интерфейсов снова используют штатный макрос библиотеки. */
+#pragma pop_macro("AMS_SF_IMPL_DEFINE_INTERFACE_SERVICE_COMMAND_META_HOLDER")
 
 namespace ams::runx::applet::sf::impl {
 
@@ -71,6 +83,36 @@ namespace ams::runx::applet::sf::impl {
        Так адрес не разрезается на части, каким бы размером порций его ни читал апплет. */
     constexpr inline size_t SnapshotSizeMax = 0x2000;
 
+    /* Ставит объект настоящей службы в ответ под тем же идентификатором, под которым он существует
+       у настоящей службы. Так запросы к объекту попадают в обёртку, а при передаче без обработки
+       доходят к тому же объекту настоящей службы. Возвращает false, только если идентификатор
+       не помещается в запас записей домена: тогда объект настоящей службы закрывается, и команда
+       обязана вернуть результат передачи запроса настоящей службе. */
+    template<typename Interface, typename Impl, typename... Args>
+    bool EmplaceWrappedObject(ams::sf::Out<ams::sf::SharedPointer<Interface>> out, ::Service *forward_object, Args &&... args) {
+        ::Service wrapped = *forward_object;
+        const u32 object_id = serviceGetObjectId(std::addressof(wrapped));
+
+        if (object_id >= runx::DomainObjectsMax) {
+            ams::runx::LogLine("Объект настоящей службы appletAE имеет идентификатор %u и не помещается в запас записей домена модуля: объект закрыт, команда передаётся без обработки",
+                               static_cast<unsigned>(object_id));
+            serviceClose(std::addressof(wrapped));
+            return false;
+        }
+
+        if (object_id != 0) {
+            /* Сеанс переведён в домен: идентификатор объекта общий с настоящей службой. */
+            out.SetValue(
+                ams::sf::CreateSharedObjectEmplaced<Interface, Impl>(std::make_unique<::Service>(wrapped), std::forward<Args>(args)...),
+                ams::sf::cmif::DomainObjectId{object_id});
+        } else {
+            /* Сеанс без домена: библиотека выдаёт объект отдельным сеансом. */
+            out.SetValue(
+                ams::sf::CreateSharedObjectEmplaced<Interface, Impl>(std::make_unique<::Service>(wrapped), std::forward<Args>(args)...));
+        }
+        return true;
+    }
+
     class StorageAccessorImpl {
         protected:
             std::unique_ptr<::Service> m_forward_service;
@@ -84,8 +126,8 @@ namespace ams::runx::applet::sf::impl {
             ~StorageAccessorImpl() { serviceClose(m_forward_service.get()); }
 
             Result GetSize(ams::sf::Out<s64> out);
-            Result Write(s64 offset, const ams::sf::InPointerBuffer &buffer);
-            Result Read(s64 offset, const ams::sf::OutPointerBuffer &buffer);
+            Result Write(s64 offset, const ams::sf::InAutoSelectBuffer &buffer);
+            Result Read(s64 offset, const ams::sf::OutAutoSelectBuffer &buffer);
     };
 
     static_assert(ams::runx::applet::sf::IsIStorageAccessor<StorageAccessorImpl>);
@@ -152,6 +194,7 @@ namespace ams::runx::applet::sf::impl {
 
             static bool IsWebApplet(ncm::ProgramId program_id);
 
+            /* Буфер атрибута апплета может отсутствовать: тогда он пустой, и настоящей службе уходит запрос без него. */
             Result OpenLibraryAppletProxy(u64 reserved, const ams::sf::ClientProcessId &client_pid, ams::sf::CopyHandle &&process_handle, const ams::sf::InBuffer &attribute, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletProxy>> out);
     };
 
@@ -160,5 +203,72 @@ namespace ams::runx::applet::sf::impl {
     /* Пишет в журнал структуру блока данных апплета. Адреса записываются без параметров запроса,
        остальные данные не записываются: в блоке могут лежать идентификаторы пользователя консоли. */
     void LogStorage(u64 program_id, StorageOrigin origin, const u8 *data, size_t size);
+
+}
+
+namespace ams::runx::sf::impl {
+
+    /* Имена интерфейсов для журнала. */
+    template<> struct GuardedInterfaceName<ams::runx::applet::sf::IAppletProxiesService>          { static constexpr const char *Name = "служба appletAE"; };
+    template<> struct GuardedInterfaceName<ams::runx::applet::sf::ILibraryAppletProxy>            { static constexpr const char *Name = "прокси апплета"; };
+    template<> struct GuardedInterfaceName<ams::runx::applet::sf::ILibraryAppletSelfAccessor>     { static constexpr const char *Name = "доступ апплета"; };
+    template<> struct GuardedInterfaceName<ams::runx::applet::sf::IStorage>                       { static constexpr const char *Name = "блок данных"; };
+    template<> struct GuardedInterfaceName<ams::runx::applet::sf::IStorageAccessor>               { static constexpr const char *Name = "доступ к блоку"; };
+
+    /* Команда 201 подаётся в двух видах: с буфером атрибута апплета (старое описание, библиотека libnx)
+       и без него (текущие версии системы). Когда клиент не прислал атрибут, настоящей службе уходит
+       запрос без него, поэтому обработчик получает пустой буфер. */
+    template<>
+    struct GuardedCommand<ams::runx::applet::sf::IAppletProxiesService, 201> {
+        using OutProxy = ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletProxy>>;
+
+        static Result InvokeWithoutAttribute(ams::sf::IServiceObject *object, u64 &&reserved, const ams::sf::ClientProcessId &client_pid, ams::sf::CopyHandle &&process_handle, OutProxy &&out) {
+            using Interface = ams::runx::applet::sf::IAppletProxiesService;
+            R_RETURN(static_cast<Interface *>(object)->OpenLibraryAppletProxy(std::move(reserved), client_pid, std::move(process_handle), ams::sf::InBuffer(), std::move(out)));
+        }
+
+        template<auto Method, typename Concrete, typename... Arguments>
+        static constexpr auto GetVariants() {
+            return std::tuple{
+                DeclaredVariant<Method, Concrete, Arguments...>::Make(),
+                CommandVariant<&GuardedCommand::InvokeWithoutAttribute, std::tuple<u64, const ams::sf::ClientProcessId &, ams::sf::CopyHandle &&, OutProxy>>{},
+            };
+        }
+    };
+
+    /* Запись и чтение блока подаются с авторасбором вида буфера: в запросе есть слот статического буфера
+       и буфер отображения, один из них пуст. Отдельные клиенты подают простой буфер отображения без слота:
+       он превращается в буфер авторазбора. */
+    template<>
+    struct GuardedCommand<ams::runx::applet::sf::IStorageAccessor, 10> {
+        static Result InvokeWithMapBuffer(ams::sf::IServiceObject *object, s64 &&offset, const ams::sf::InBuffer &buffer) {
+            using Interface = ams::runx::applet::sf::IStorageAccessor;
+            R_RETURN(static_cast<Interface *>(object)->Write(std::move(offset), ams::sf::InAutoSelectBuffer(buffer.GetPointer(), buffer.GetSize())));
+        }
+
+        template<auto Method, typename Concrete, typename... Arguments>
+        static constexpr auto GetVariants() {
+            return std::tuple{
+                DeclaredVariant<Method, Concrete, Arguments...>::Make(),
+                CommandVariant<&GuardedCommand::InvokeWithMapBuffer, std::tuple<s64, const ams::sf::InBuffer &>>{},
+            };
+        }
+    };
+
+    template<>
+    struct GuardedCommand<ams::runx::applet::sf::IStorageAccessor, 11> {
+        static Result InvokeWithMapBuffer(ams::sf::IServiceObject *object, s64 &&offset, const ams::sf::OutBuffer &buffer) {
+            using Interface = ams::runx::applet::sf::IStorageAccessor;
+            R_RETURN(static_cast<Interface *>(object)->Read(std::move(offset), ams::sf::OutAutoSelectBuffer(buffer.GetPointer(), buffer.GetSize())));
+        }
+
+        template<auto Method, typename Concrete, typename... Arguments>
+        static constexpr auto GetVariants() {
+            return std::tuple{
+                DeclaredVariant<Method, Concrete, Arguments...>::Make(),
+                CommandVariant<&GuardedCommand::InvokeWithMapBuffer, std::tuple<s64, const ams::sf::OutBuffer &>>{},
+            };
+        }
+    };
 
 }
