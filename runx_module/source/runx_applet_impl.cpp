@@ -24,6 +24,9 @@
 
 namespace ams::runx::applet::sf::impl {
 
+/* Заполняется при запуске модуля, дальше только читается. */
+web_applet_mode::Sequence g_web_applet_modes{};
+
 bool AppletProxiesServiceImpl::IsWebApplet(ncm::ProgramId program_id) {
     /* Браузер привязки аккаунта и процесс, который загружает для него страницы. */
     return program_id.value == 0x0100000000001013ul || program_id.value == 0x0100000000001042ul;
@@ -118,6 +121,68 @@ namespace {
                            static_cast<unsigned>(run.offset), description);
     }
 
+    /* Текущий режим обработки данных запуска и число запусков апплета в этой загрузке. Обработчики обёртки
+       выполняются на одном потоке менеджера, отдельная синхронизация не нужна. */
+    size_t g_web_applet_launch = 0;
+    web_applet_mode::Mode g_web_applet_mode = web_applet_mode::Mode::ReplaceHost;
+
+    /* Новый запуск апплета, который показывает страницу: режим берётся из последовательности по номеру запуска. */
+    void NoteWebAppletLaunch(u64 program_id) {
+        if (program_id != 0x0100000000001042ul) {
+            return;
+        }
+
+        g_web_applet_mode = web_applet_mode::For(g_web_applet_modes, g_web_applet_launch);
+        ams::runx::LogLine("Процесс %016lx: запуск апплета %u, режим данных запуска: %s",
+                           static_cast<unsigned long>(program_id), static_cast<unsigned>(g_web_applet_launch + 1),
+                           web_applet_mode::Name(g_web_applet_mode));
+        g_web_applet_launch++;
+    }
+
+    /* Режим после замены имени: запись списка разрешённых адресов с именем RunX, а для вида «общая страница»
+       ещё и смена вида апплета в заголовке. Список из блока описан в открытом описании только для этого вида,
+       поэтому проверяются оба варианта. */
+    void ApplyWebAppletMode(u64 program_id, uint8_t *data, size_t size, const runx::web_arg::Block &block, const char *host) {
+        const auto pid = static_cast<unsigned long>(program_id);
+        const web_applet_mode::Mode mode = g_web_applet_mode;
+        if (mode == web_applet_mode::Mode::ReplaceHost) {
+            return;
+        }
+
+        char pattern[runx::web_arg::WhitelistTextMax];
+        if (!runx::web_arg::BuildHostWhitelist(host, std::strlen(host), pattern, sizeof(pattern))) {
+            ams::runx::LogLine("Процесс %016lx, список разрешённых адресов не добавлен: шаблон для имени %s не собрался. Данные запуска переданы апплету с заменой имени", pid, host);
+            return;
+        }
+
+        const runx::web_arg::AppendReport report = runx::web_arg::AppendTextEntry(data, size, block, runx::web_arg::WhitelistEntryType, pattern, runx::web_arg::WhitelistEntrySize);
+        switch (report.status) {
+            case runx::web_arg::AppendStatus::Appended:
+                ams::runx::LogLine("Процесс %016lx, список разрешённых адресов: добавлена запись типа 0xA размером %u, записей %u, занято %u из %u байт. Шаблон: %s",
+                                   pid, static_cast<unsigned>(runx::web_arg::WhitelistEntrySize), static_cast<unsigned>(report.count),
+                                   static_cast<unsigned>(report.used), static_cast<unsigned>(size), pattern);
+                break;
+            case runx::web_arg::AppendStatus::AlreadyPresent:
+                ams::runx::LogLine("Процесс %016lx, список разрешённых адресов: запись уже задана вызывающим процессом, модуль её не меняет", pid);
+                return;
+            case runx::web_arg::AppendStatus::NoRoom:
+                ams::runx::LogLine("Процесс %016lx, список разрешённых адресов не добавлен: в блоке нет места (занято %u из %u байт). Данные запуска переданы апплету с заменой имени",
+                                   pid, static_cast<unsigned>(report.used), static_cast<unsigned>(size));
+                return;
+            case runx::web_arg::AppendStatus::TooLong:
+                ams::runx::LogLine("Процесс %016lx, список разрешённых адресов не добавлен: шаблон длиннее записи. Данные запуска переданы апплету с заменой имени", pid);
+                return;
+            case runx::web_arg::AppendStatus::NotStorage:
+                return;
+        }
+
+        if (mode == web_applet_mode::Mode::WhitelistWebKind) {
+            const auto before = static_cast<unsigned>(block.kind);
+            runx::web_arg::SetAppletKind(data, size, runx::web_arg::AppletKindWeb);
+            ams::runx::LogLine("Процесс %016lx, вид апплета заменён с %u на %u («общая страница»)", pid, before, static_cast<unsigned>(runx::web_arg::AppletKindWeb));
+        }
+    }
+
     /* Решение по имени сервера из адреса страницы: то же правило из hosts.txt, по которому служба TLS меняет имя. */
     constexpr runx::web_arg::HostRule ResolvePageHost(void *, const char *host, size_t host_size, const char **out_replacement) {
         const runx::HostDecision decision = runx::g_host_rules.Decide(host, host_size);
@@ -147,6 +212,8 @@ namespace {
                 ams::runx::LogLine("Процесс %016lx, адрес страницы: имя сервера %s заменено на %s по правилу из hosts.txt. Адрес был %u знаков, стал %u, запись %u знаков, запас %u",
                                    pid, host, replacement, old_length, static_cast<unsigned>(report.new_length), capacity,
                                    static_cast<unsigned>(capacity > report.new_length + 1 ? capacity - report.new_length - 1 : 0));
+                /* Дальнейшие шаги режима идут только после состоявшейся замены имени. */
+                ApplyWebAppletMode(program_id, data, size, block, replacement);
                 break;
             case runx::web_arg::ReplaceStatus::TooLong:
                 ams::runx::LogLine("Процесс %016lx, адрес страницы: имя сервера %s не заменено: новое имя %s длиннее на %u знаков, адрес %u знаков не помещается в запись %u знаков. Адрес передан апплету прежним",
@@ -453,6 +520,8 @@ Result AppletProxiesServiceImpl::OpenLibraryAppletProxy(const ams::sf::ClientPro
 
     ams::runx::LogLine("Процесс %016lx: открыт прокси библиотечного апплета, номер объекта у настоящей службы %u, данные запуска разбираются для журнала",
                        pid, static_cast<unsigned>(::serviceGetObjectId(std::addressof(proxy))));
+
+    NoteWebAppletLaunch(m_client_info.program_id.value);
 
     /* Здесь запрос нельзя передать настоящей службе без обработки: она уже получила его. Возвращается отказ. */
     if (!EmplaceWrappedObject<ILibraryAppletProxy, LibraryAppletProxyImpl>(out, std::addressof(proxy), m_forward_service, m_client_info)) {

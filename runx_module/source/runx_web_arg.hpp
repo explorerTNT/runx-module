@@ -384,6 +384,154 @@ inline ReplaceReport ReplacePageHost(uint8_t *data, size_t size, const Block &bl
     return report;
 }
 
+/* Тип записи со списком разрешённых адресов: строка, по одному регулярному выражению на строку. */
+constexpr uint16_t WhitelistEntryType = 0xA;
+
+/* Вид апплета «общая страница» (WebShimKind_Web в открытом описании): для него описан список из блока. */
+constexpr uint32_t AppletKindWeb = 5;
+
+/* Размер записи списка, которую добавляет модуль: текст с нулём и запас нулей. В хранилище остаётся
+   меньше 0x1000 (размер записи в открытом описании), поэтому запись короче. */
+constexpr size_t WhitelistEntrySize = 2048;
+
+/* Наибольшая длина шаблона списка разрешённых адресов. */
+constexpr size_t WhitelistTextMax = 320;
+
+enum class AppendStatus : uint8_t {
+    NotStorage,     /* Блок не разобран как хранилище аргументов. */
+    AlreadyPresent, /* Запись этого типа уже есть: список задаёт вызывающий процесс, модуль его не меняет. */
+    TooLong,        /* Текст не помещается в запись. */
+    NoRoom,         /* В блоке нет места для записи. */
+    Appended,       /* Запись добавлена в конец списка, число записей в заголовке увеличено. */
+};
+
+struct AppendReport {
+    AppendStatus status;
+    size_t offset; /* Смещение заголовка новой записи от начала блока. */
+    size_t used;   /* Сколько байт блока занято до добавления. */
+    size_t count;  /* Число записей после добавления. */
+};
+
+/* Конец списка записей: смещение сразу за данными последней разобранной записи. */
+inline size_t EntriesEnd(const Block &block) {
+    size_t position = HeaderSize;
+    for (size_t index = 0; index < block.entry_count; index++) {
+        position = block.entries[index].offset + block.entries[index].size;
+    }
+    return position;
+}
+
+/* Шаблон списка разрешённых адресов для одного имени сервера: адреса по схеме https с этим именем.
+   Точки в имени экранируются, чтобы знак точки не означал «любой знак». */
+inline bool BuildHostWhitelist(const char *host, size_t host_size, char *out, size_t out_size) {
+    static const char prefix[] = "^https://";
+    static const char suffix[] = "/.*";
+    if (out == nullptr || out_size == 0 || host == nullptr || host_size == 0) {
+        return false;
+    }
+
+    size_t length = 0;
+    const auto put = [&length, out, out_size](char symbol) {
+        if (length + 1 >= out_size) {
+            return false;
+        }
+        out[length++] = symbol;
+        return true;
+    };
+
+    for (size_t index = 0; index < sizeof(prefix) - 1; index++) {
+        if (!put(prefix[index])) {
+            return false;
+        }
+    }
+    for (size_t index = 0; index < host_size && host[index] != '\0'; index++) {
+        const char symbol = host[index];
+        if (!IsHostSymbol(symbol)) {
+            return false;
+        }
+        if (symbol == '.' && !put('\\')) {
+            return false;
+        }
+        if (!put(symbol)) {
+            return false;
+        }
+    }
+    for (size_t index = 0; index < sizeof(suffix) - 1; index++) {
+        if (!put(suffix[index])) {
+            return false;
+        }
+    }
+    out[length] = '\0';
+    return true;
+}
+
+/* Добавляет в конец списка записей новую запись с текстом и нулями до конца записи. Список
+   используется целиком, только если он разобран полностью. */
+inline AppendReport AppendTextEntry(uint8_t *data, size_t size, const Block &block, uint16_t type, const char *text, size_t entry_size) {
+    AppendReport report{AppendStatus::NotStorage, 0, 0, 0};
+    if (data == nullptr || block.layout != Layout::Ok || text == nullptr || entry_size < EntryHeaderSize || entry_size > 0xFFFF || size < HeaderSize) {
+        return report;
+    }
+
+    const size_t used = EntriesEnd(block);
+    report.used = used;
+    report.count = block.entry_count;
+    for (size_t index = 0; index < block.entry_count; index++) {
+        if (block.entries[index].type == type) {
+            report.status = AppendStatus::AlreadyPresent;
+            return report;
+        }
+    }
+
+    size_t length = 0;
+    while (text[length] != '\0') {
+        length++;
+    }
+    if (length + 1 > entry_size) {
+        report.status = AppendStatus::TooLong;
+        return report;
+    }
+    if (block.entry_count != block.declared_count || block.declared_count >= 0xFFFF || used > size || size - used < EntryHeaderSize + entry_size) {
+        report.status = AppendStatus::NoRoom;
+        return report;
+    }
+
+    const size_t header = used;
+    data[header] = static_cast<uint8_t>(type & 0xFF);
+    data[header + 1] = static_cast<uint8_t>(type >> 8);
+    data[header + 2] = static_cast<uint8_t>(entry_size & 0xFF);
+    data[header + 3] = static_cast<uint8_t>(entry_size >> 8);
+    for (size_t index = 4; index < EntryHeaderSize; index++) {
+        data[header + index] = 0;
+    }
+    for (size_t index = 0; index < entry_size; index++) {
+        data[header + EntryHeaderSize + index] = 0;
+    }
+    for (size_t index = 0; index <= length; index++) {
+        data[header + EntryHeaderSize + index] = static_cast<uint8_t>(text[index]);
+    }
+
+    const uint16_t count = static_cast<uint16_t>(block.declared_count + 1);
+    data[0] = static_cast<uint8_t>(count & 0xFF);
+    data[1] = static_cast<uint8_t>(count >> 8);
+
+    report.offset = header;
+    report.count = count;
+    report.status = AppendStatus::Appended;
+    return report;
+}
+
+/* Записывает вид апплета в заголовок блока. */
+inline bool SetAppletKind(uint8_t *data, size_t size, uint32_t kind) {
+    if (data == nullptr || size < HeaderSize) {
+        return false;
+    }
+    for (size_t index = 0; index < 4; index++) {
+        data[4 + index] = static_cast<uint8_t>((kind >> (8 * index)) & 0xFF);
+    }
+    return true;
+}
+
 /* Текстовый фрагмент блока: для карты блока, который не разбирается как хранилище аргументов. */
 struct TextRun {
     size_t offset;   /* Смещение от начала блока. */

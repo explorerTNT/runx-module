@@ -692,6 +692,63 @@ DelayReading ReadActivateDelay(unsigned *out_delay_ms) {
     }
 }
 
+/* Файл последовательности режимов данных запуска веб-апплета (web-applet-mode.txt): без него в данных запуска
+   только заменяется имя сервера. Файл не выключает модуль: если он не читается или не разбирается,
+   остаётся замена имени. Читается один раз при запуске модуля, до перехвата. */
+constexpr const char *WebAppletModePathFormat = "%s:/atmosphere/config/runx-module/web-applet-mode.txt";
+
+/* Последовательность короткая, остальное в файле могут занимать комментарии. */
+constexpr size_t WebAppletModeFileLengthMax = 128;
+
+void ReadWebAppletModes() {
+    using runx::applet::sf::impl::g_web_applet_modes;
+
+    g_web_applet_modes = runx::web_applet_mode::Sequence{};
+
+    char path[0x80];
+    util::SNPrintf(path, sizeof(path), WebAppletModePathFormat, ams::fs::impl::SdCardFileSystemMountName);
+
+    fs::FileHandle handle;
+    const Result open_result = fs::OpenFile(std::addressof(handle), path, fs::OpenMode_Read);
+    if (R_FAILED(open_result)) {
+        if (!fs::ResultPathNotFound::Includes(open_result)) {
+            runx::LogLine("Не удалось прочитать atmosphere/config/runx-module/web-applet-mode.txt: ошибка %u-%u. В данных запуска веб-апплета только заменяется имя сервера",
+                          static_cast<unsigned>(open_result.GetModule()), static_cast<unsigned>(open_result.GetDescription()));
+        }
+        return;
+    }
+    ON_SCOPE_EXIT { fs::CloseFile(handle); };
+
+    /* Читается на байт больше допустимого, чтобы заметить лишние данные. */
+    char data[WebAppletModeFileLengthMax + 1];
+    size_t read_size = 0;
+    const Result read_result = fs::ReadFile(std::addressof(read_size), handle, 0, data, sizeof(data));
+    if (R_FAILED(read_result)) {
+        runx::LogLine("Не удалось прочитать atmosphere/config/runx-module/web-applet-mode.txt: ошибка %u-%u. В данных запуска веб-апплета только заменяется имя сервера",
+                      static_cast<unsigned>(read_result.GetModule()), static_cast<unsigned>(read_result.GetDescription()));
+        return;
+    }
+
+    runx::web_applet_mode::Sequence sequence{};
+    if (read_size > WebAppletModeFileLengthMax || !runx::web_applet_mode::Parse(data, read_size, std::addressof(sequence))) {
+        runx::LogLine("Файл web-applet-mode.txt не разобран: ожидаются числа от 0 до %u через пробел, по одному режиму на запуск апплета. В данных запуска веб-апплета только заменяется имя сервера",
+                      static_cast<unsigned>(runx::web_applet_mode::ModeMax));
+        return;
+    }
+
+    g_web_applet_modes = sequence;
+    if (sequence.count == 0) {
+        runx::LogLine("Файл web-applet-mode.txt пуст: в данных запуска веб-апплета только заменяется имя сервера");
+        return;
+    }
+    for (size_t index = 0; index < sequence.count; index++) {
+        const bool last = index + 1 == sequence.count;
+        runx::LogLine("Файл web-applet-mode.txt: запуск апплета %u%s: %s",
+                      static_cast<unsigned>(index + 1), last && sequence.count > 1 ? " и далее" : "",
+                      runx::web_applet_mode::Name(sequence.modes[index]));
+    }
+}
+
 void WaitActivateDelay(unsigned delay_ms) {
     for (unsigned waited = 0; waited < delay_ms; waited += ActivateDelaySliceMs) {
         const unsigned slice = std::min(ActivateDelaySliceMs, delay_ms - waited);
@@ -885,6 +942,10 @@ void Main() {
        блокировкой с предохранителем. Неудача не мешает перехвату ssl: данные запуска веб-апплета просто
        не разбираются. */
     if (HasConfigFlag("web-applet.flag")) {
+        /* Последовательность режимов читается до любых запросов к обёртке: на пути обработки запроса
+           обращений к карте памяти нет. */
+        ReadWebAppletModes();
+
         /* Сторож останавливается на время ожидания, как при отложенной активации: его срок отсчитывается
            от запуска модуля и вышел бы, пока основной поток не дошёл до цикла. После ожидания срок
            отсчитывается заново. Обслуживание ssl в это время уже работает. */

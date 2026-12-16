@@ -16,11 +16,14 @@
 /* Проверка разборщика аргументов запуска веб-апплета обычным компилятором, без консоли.
    Запуск: tools/test-web-arg.sh */
 #include "../runx_module/source/runx_web_arg.hpp"
+#include "../runx_module/source/runx_web_applet_mode.hpp"
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 using namespace ams::runx::web_arg;
+using namespace ams::runx::web_applet_mode;
+using namespace ams::runx;
 
 static int failures = 0;
 static void check(bool ok, const char *what) { if (!ok) { failures++; std::printf("СБОЙ: %s\n", what); } else std::printf("ок: %s\n", what); }
@@ -213,6 +216,61 @@ static void TestDiagnostics() {
     check(FindTextRuns(raw.data(), raw.size(), runs, 1) == 1 && FindTextRuns(nullptr, 8, runs, TextRunMax) == 0, "карта текста: предел числа фрагментов и нулевые данные");
 }
 
+static void TestWhitelist() {
+    using web_applet_mode::Mode;
+
+    char pattern[WhitelistTextMax];
+    check(BuildHostWhitelist("runx.91.199.147.209.sslip.io", std::strlen("runx.91.199.147.209.sslip.io"), pattern, sizeof(pattern))
+          && std::strcmp(pattern, "^https://runx\\.91\\.199\\.147\\.209\\.sslip\\.io/.*") == 0, "шаблон списка разрешённых адресов");
+    check(BuildHostWhitelist("a.b", 3, pattern, 13) == false && BuildHostWhitelist("a b", 3, pattern, sizeof(pattern)) == false, "шаблон не собирается из недопустимого имени или тесного буфера");
+
+    /* Запись добавляется в конец списка, число записей в заголовке растёт, хвост записи заполнен нулями. */
+    const char *url = "https://accounts.nintendo.com/connect/1.0.0/authorize?state=abc";
+    std::vector<uint8_t> b = MakeStorage(url, 96);
+    std::vector<uint8_t> larger(8192, 0);
+    std::memcpy(larger.data(), b.data(), b.size());
+    Block block = Parse(larger.data(), larger.size());
+    const size_t end = EntriesEnd(block);
+    check(end == b.size(), "конец списка записей");
+    AppendReport append = AppendTextEntry(larger.data(), larger.size(), block, WhitelistEntryType, "^https://a\\.b/.*", 64);
+    check(append.status == AppendStatus::Appended && append.offset == end && append.count == 3 && append.used == b.size(), "запись добавлена в конец списка");
+    const Block after = Parse(larger.data(), larger.size());
+    check(after.layout == Layout::Ok && after.entry_count == 3 && after.entries[2].type == WhitelistEntryType && after.entries[2].size == 64
+          && std::strcmp(reinterpret_cast<const char *>(larger.data() + after.entries[2].offset), "^https://a\\.b/.*") == 0, "новая запись читается разборщиком");
+    bool zeros = true;
+    const size_t text_end = after.entries[2].offset + std::strlen("^https://a\\.b/.*") + 1;
+    for (size_t index = text_end; index < after.entries[2].offset + 64; index++) {
+        zeros = zeros && larger[index] == 0;
+    }
+    check(zeros && std::memcmp(larger.data() + 2, b.data() + 2, b.size() - 2) == 0, "прочие данные не изменились, хвост новой записи заполнен нулями");
+
+    /* Вторая запись того же типа не добавляется, как и запись в блок без места. */
+    append = AppendTextEntry(larger.data(), larger.size(), after, WhitelistEntryType, "^https://c/.*", 64);
+    check(append.status == AppendStatus::AlreadyPresent, "существующая запись не дублируется");
+    AppendReport tight = AppendTextEntry(larger.data(), b.size() + EntryHeaderSize + 10, block, WhitelistEntryType, "^https://a\\.b/.*", 64);
+    check(tight.status == AppendStatus::NoRoom, "запись не добавляется в блок без места");
+    tight = AppendTextEntry(larger.data(), larger.size(), block, WhitelistEntryType, "^https://a\\.b/.*", 8);
+    check(tight.status == AppendStatus::TooLong, "запись не добавляется, если текст длиннее записи");
+
+    /* Вид апплета меняется в заголовке. */
+    check(SetAppletKind(larger.data(), larger.size(), AppletKindWeb) && Parse(larger.data(), larger.size()).kind == AppletKindWeb, "вид апплета записан в заголовок");
+    check(!SetAppletKind(nullptr, 8, AppletKindWeb) && !SetAppletKind(larger.data(), 7, AppletKindWeb), "вид апплета не пишется в короткий блок");
+}
+
+static void TestModes() {
+    using web_applet_mode::Mode;
+    using web_applet_mode::Sequence;
+
+    Sequence sequence{};
+    check(web_applet_mode::Parse("1 2", 3, &sequence) && sequence.count == 2 && sequence.modes[0] == Mode::Whitelist && sequence.modes[1] == Mode::WhitelistWebKind, "последовательность из двух режимов");
+    check(web_applet_mode::For(sequence, 0) == Mode::Whitelist && web_applet_mode::For(sequence, 1) == Mode::WhitelistWebKind && web_applet_mode::For(sequence, 7) == Mode::WhitelistWebKind, "режим по номеру запуска, после конца повторяется последний");
+    const std::string commented = "# комментарий\n2\n";
+    check(web_applet_mode::Parse(commented.data(), commented.size(), &sequence) && sequence.count == 1 && sequence.modes[0] == Mode::WhitelistWebKind, "комментарий и перевод строки");
+    check(web_applet_mode::Parse("", 0, &sequence) && sequence.count == 0 && web_applet_mode::For(sequence, 0) == Mode::ReplaceHost, "пустой файл: только замена имени");
+    check(!web_applet_mode::Parse("3", 1, &sequence) && !web_applet_mode::Parse("12", 2, &sequence) && !web_applet_mode::Parse("a", 1, &sequence)
+          && !web_applet_mode::Parse("1 2 0 1 2 0 1 2 0", 17, &sequence), "недопустимые последовательности не разбираются");
+}
+
 int main() {
     /* Синтетический блок: вид апплета 2 (вход в аккаунт), адрес с параметрами и запись с бинарными данными. */
     const char *url = "https://example.test/connect/1.0.0/authorize?client_id=secret&state=once";
@@ -250,6 +308,10 @@ int main() {
     /* Замена имени сервера в адресе страницы. */
     TestReplacement();
     TestDiagnostics();
+
+    /* Список разрешённых адресов, вид апплета и последовательность режимов. */
+    TestWhitelist();
+    TestModes();
 
     std::printf(failures == 0 ? "все проверки пройдены\n" : "ошибок: %d\n", failures);
     return failures == 0 ? 0 : 1;

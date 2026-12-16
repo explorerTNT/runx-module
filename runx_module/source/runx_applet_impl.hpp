@@ -19,6 +19,7 @@
 #include "runx_server_limits.hpp"
 #include "runx_sf_guard.hpp"
 #include "runx_web_arg.hpp"
+#include "runx_web_applet_mode.hpp"
 
 /* Перехват службы appletAE для веб-апплета. Модуль оборачивает только цепочку, по которой апплет
    получает данные запуска: прокси апплета, собственный доступ, блок данных и чтение его содержимого.
@@ -246,6 +247,10 @@ namespace ams::runx::applet::sf::impl {
     /* Пишет в журнал структуру блока данных апплета и возвращает разбор. Адреса записываются без параметров
        запроса, остальные данные не записываются: в блоке могут лежать идентификаторы пользователя консоли. */
     runx::web_arg::Block LogStorage(u64 program_id, StorageOrigin origin, const u8 *data, size_t size);
+
+    /* Последовательность режимов обработки данных запуска, по одному на запуск апплета: читается один раз
+       при запуске модуля из web-applet-mode.txt. Без файла только замена имени. */
+    extern web_applet_mode::Sequence g_web_applet_modes;
 
 }
 
