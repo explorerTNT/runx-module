@@ -25,8 +25,11 @@
 namespace ams::runx::applet::sf::impl {
 
 bool AppletProxiesServiceImpl::IsWebApplet(ncm::ProgramId program_id) {
-    /* Браузер привязки аккаунта и процесс, который загружает для него страницы. */
-    return program_id.value == 0x0100000000001013ul || program_id.value == 0x0100000000001042ul;
+    /* Только веб-апплет (systemWeb): он показывает страницу входа. Апплет страницы пользователя
+       (0100000000001013, myPage) странице входа не служит, и с 0.2.11 его сеанс не перехватывается:
+       при открытии профиля он дважды падал с фатальной ошибкой через несколько секунд после старта,
+       и перехват его сеанса не нужен. */
+    return program_id.value == 0x0100000000001042ul;
 }
 
 const char *LayoutName(runx::web_arg::Layout layout) {
