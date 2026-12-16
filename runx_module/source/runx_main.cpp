@@ -668,6 +668,31 @@ void Main() {
 
     runx::LogLine("Модуль RunX %d.%d.%d запущен: перехват ssl и ssl:s включён для процессов из списка", RUNX_MODULE_VERSION_MAJOR, RUNX_MODULE_VERSION_MINOR, RUNX_MODULE_VERSION_MICRO);
 
+    /* Отсрочка читается до объявления перехвата: с отсрочкой клиенты обязаны работать с настоящей службой,
+       пока перехвата нет. */
+    unsigned delay_ms = 0;
+    if (ReadActivateDelay(std::addressof(delay_ms)) == DelayReading::Damaged) {
+        FinishWithoutMitm();
+        return;
+    }
+
+    /* Перехват объявляется заранее, сразу после списания аренды: сейчас службы ssl ещё нет в sm, и ни один
+       процесс не успел получить их прямой сеанс. Служба appletAE появляется в sm позже, чем процессы
+       обращаются к ssl (на 14-21-й секундах загрузки), а регистрация перехвата идёт после ожидания appletAE.
+       Без объявления эти процессы получают прямой сеанс настоящей службы и работают мимо модуля всю загрузку:
+       так было в сборках 0.2.1 и 0.2.2 (ошибка 2123-0011 от процесса account без подмены сертификата).
+       С отсрочкой активации объявления нет: клиенты не должны ждать окончания отсрочки. С флагом skip-ssl.flag
+       перехват службы ssl не регистрируется, поэтому и не объявляется. */
+    if (delay_ms == 0 && !HasConfigFlag("skip-ssl.flag")) {
+        const Result declare_result = runx::DeclareFutureMitms();
+        if (R_SUCCEEDED(declare_result)) {
+            runx::LogLine("Перехват служб ssl и ssl:s объявлен заранее: их клиенты ждут, пока модуль зарегистрирует перехват");
+        } else {
+            runx::LogLine("Не удалось объявить перехват заранее: ошибка %u-%u. Клиенты, обратившиеся к службам раньше регистрации, работают с настоящими службами",
+                          static_cast<unsigned>(declare_result.GetModule()), static_cast<unsigned>(declare_result.GetDescription()));
+        }
+    }
+
     /* Диагностика лимитов запускается сразу после аренды, раньше любого шага, который может повлиять на систему:
        в лог попадает расход ресурсов и до регистрации перехвата, и после неё. Неудача запуска меняет только
        состав лога. */
@@ -681,11 +706,6 @@ void Main() {
     ON_SCOPE_EXIT { runx::limits_diag::Stop(); };
 
     /* Отложенная активация: пока идёт отсрочка, модуль ничего не перехватывает. */
-    unsigned delay_ms = 0;
-    if (ReadActivateDelay(std::addressof(delay_ms)) == DelayReading::Damaged) {
-        FinishWithoutMitm();
-        return;
-    }
     if (delay_ms > 0) {
         runx::LogLine("Отложенная активация: перехват регистрируется через %u мс. До этого момента модуль ничего не перехватывает", delay_ms);
 
@@ -717,7 +737,8 @@ void Main() {
 
     /* Служба appletAE нужна только с флагом web-applet.flag. Она регистрируется в sm позже службы ssl, поэтому
        ждём её отдельно. Сторож останавливается на время ожидания, как при отложенной активации: его срок
-       отсчитывается от запуска модуля и вышел бы, пока перехвата ещё нет. Перехвата в этот момент нет никакого. */
+       отсчитывается от запуска модуля и вышел бы, пока перехвата ещё нет. Самого перехвата в это время нет,
+       клиентов держит только раннее объявление, а ожидание ограничено 30 секундами. */
     bool has_applet_service = false;
     if (HasConfigFlag("web-applet.flag")) {
         runx::StopWatchdog();
@@ -802,9 +823,16 @@ void Main() {
     }
 
     if (R_FAILED(system_result)) {
-        /* Перехват ssl уже работает, поэтому модуль продолжает обслуживать его один. */
+        /* Перехват ssl уже работает, поэтому модуль продолжает обслуживать его один. Заранее данное объявление
+           ssl:s снимается: иначе клиенты этой службы ждали бы перехвата, которого не будет. */
         runx::LogLine("Не удалось зарегистрировать перехват ssl:s: ошибка %u-%u. Модуль работает только с ssl",
                       static_cast<unsigned>(system_result.GetModule()), static_cast<unsigned>(system_result.GetDescription()));
+
+        const Result clear_result = sm::mitm::ClearFutureMitm(runx::MitmSslSystemServiceName);
+        if (R_FAILED(clear_result) && !sm::ResultNotRegistered::Includes(clear_result)) {
+            runx::LogLine("Не удалось снять предварительное объявление ssl:s: ошибка %u-%u",
+                          static_cast<unsigned>(clear_result.GetModule()), static_cast<unsigned>(clear_result.GetDescription()));
+        }
     }
 
     /* Обслуживание запускается сразу после регистрации. Вопросы диспетчера служб до этого момента

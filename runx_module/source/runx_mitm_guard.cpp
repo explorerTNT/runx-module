@@ -177,6 +177,22 @@ bool HasSystemMitmService() {
     return hos::GetVersion() >= hos::Version_15_0_0;
 }
 
+Result DeclareFutureMitms() {
+    const sm::ServiceName names[] = {MitmSslServiceName, MitmSslSystemServiceName};
+    const size_t count = HasSystemMitmService() ? 2 : 1;
+
+    /* Объявляются обе службы, даже если первая не объявилась: по ошибке основной поток решает, что делать,
+       а объявление второй снимается на выходе без перехвата. */
+    Result result = ResultSuccess();
+    for (size_t i = 0; i < count; i++) {
+        const Result declare_result = sm::mitm::DeclareFutureMitm(names[i]);
+        if (R_FAILED(declare_result) && R_SUCCEEDED(result)) {
+            result = declare_result;
+        }
+    }
+    return result;
+}
+
 FutureMitmClearReport ClearFutureMitmDeclarations(TimeSpan retry_budget) {
     const sm::ServiceName names[] = {MitmSslServiceName, MitmSslSystemServiceName};
     const size_t count = HasSystemMitmService() ? 2 : 1;
