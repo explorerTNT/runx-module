@@ -16,6 +16,7 @@
 #include "runx_applet_impl.hpp"
 #include "shim/applet_shim.h"
 #include "runx_process_filter.hpp"
+#include "runx_host_rules.hpp"
 #include <stratosphere.hpp>
 
 /* Трассировка команд включается файлом log-commands.flag. Пока она выключена, макрос сводится к одной проверке флага. */
@@ -39,53 +40,179 @@ const char *LayoutName(runx::web_arg::Layout layout) {
     }
 }
 
-void LogStorage(u64 program_id, StorageOrigin origin, const u8 *data, size_t size) {
+namespace {
+
+    /* Схема адреса в тексте, если она есть: знаки до «://». Сам текст в журнал не пишется. */
+    bool CopyScheme(const uint8_t *data, size_t length, char *out, size_t out_size) {
+        if (out_size < 2) {
+            return false;
+        }
+        out[0] = '\0';
+        for (size_t i = 1; i + 2 < length && i < out_size - 1; i++) {
+            if (data[i] != ':' || data[i + 1] != '/' || data[i + 2] != '/') {
+                continue;
+            }
+            for (size_t j = 0; j < i; j++) {
+                const char symbol = static_cast<char>(data[j]);
+                const bool letter = (symbol >= 'a' && symbol <= 'z') || (symbol >= 'A' && symbol <= 'Z') || (symbol >= '0' && symbol <= '9');
+                if (!letter && symbol != '+' && symbol != '-' && symbol != '.') {
+                    return false;
+                }
+                out[j] = symbol;
+            }
+            out[i] = '\0';
+            return true;
+        }
+        return false;
+    }
+
+    /* Описание текстовых данных для журнала без их содержимого: адрес пишется до знака вопроса,
+       для прочего текста указывается только схема. */
+    void DescribeText(const uint8_t *text, size_t size, char *out, size_t out_size) {
+        char address[runx::web_arg::AddressTextMax];
+        char scheme[24];
+        const size_t length = runx::web_arg::TextLength(text, size);
+        const char *ending = length < size ? "" : ", строка не закончена нулём";
+        const runx::web_arg::Text kind = runx::web_arg::Describe(text, size, address, sizeof(address));
+
+        if (kind == runx::web_arg::Text::Address) {
+            size_t query = 0;
+            while (query < length && text[query] != '?') {
+                query++;
+            }
+            if (query < length) {
+                util::SNPrintf(out, out_size, "адрес %u знаков, адрес без параметров запроса: %s, параметров запроса %u знаков (не записываются)%s",
+                               static_cast<unsigned>(length), address, static_cast<unsigned>(length - query - 1), ending);
+            } else {
+                util::SNPrintf(out, out_size, "адрес %u знаков, адрес без параметров запроса: %s%s",
+                               static_cast<unsigned>(length), address, ending);
+            }
+        } else if (length >= 4 && CopyScheme(text, length, scheme, sizeof(scheme))) {
+            util::SNPrintf(out, out_size, "текст %u знаков со схемой «%s» (не записывается)%s",
+                           static_cast<unsigned>(length), scheme, ending);
+        } else if (length == 0) {
+            util::SNPrintf(out, out_size, "пусто");
+        } else if (kind == runx::web_arg::Text::NotAddress) {
+            util::SNPrintf(out, out_size, "текст %u знаков без схемы адреса (не записывается)%s",
+                           static_cast<unsigned>(length), ending);
+        } else {
+            util::SNPrintf(out, out_size, "бинарные данные (не записываются)");
+        }
+    }
+
+    void LogEntry(u64 program_id, size_t index, const runx::web_arg::Entry &entry, const u8 *data) {
+        char description[224];
+        DescribeText(data + entry.offset, entry.size, description, sizeof(description));
+        ams::runx::LogLine("Процесс %016lx, запись %u: тип 0x%x, размер %u, %s",
+                           static_cast<unsigned long>(program_id), static_cast<unsigned>(index + 1),
+                           static_cast<unsigned>(entry.type), static_cast<unsigned>(entry.size), description);
+    }
+
+    void LogTextRun(u64 program_id, size_t index, const runx::web_arg::TextRun &run, const u8 *data) {
+        /* За фрагментом в блоке нуль: он показывается как конец строки, но в длину не входит. */
+        const size_t size = run.length + (run.terminated ? 1 : 0);
+        char description[224];
+        DescribeText(data + run.offset, size, description, sizeof(description));
+        ams::runx::LogLine("Процесс %016lx, текст блока, фрагмент %u: смещение %u, %s",
+                           static_cast<unsigned long>(program_id), static_cast<unsigned>(index + 1),
+                           static_cast<unsigned>(run.offset), description);
+    }
+
+    /* Решение по имени сервера из адреса страницы: то же правило из hosts.txt, по которому служба TLS меняет имя. */
+    constexpr runx::web_arg::HostRule ResolvePageHost(void *, const char *host, size_t host_size, const char **out_replacement) {
+        const runx::HostDecision decision = runx::g_host_rules.Decide(host, host_size);
+        if (decision.type == runx::HostDecisionType::Replace) {
+            *out_replacement = decision.replacement;
+            return runx::web_arg::HostRule::Replace;
+        }
+        return runx::web_arg::HostRule::Keep;
+    }
+
+    /* Заменяет имя сервера в адресе страницы (запись типа 0x1) и пишет итог: имена и длины,
+       без параметров запроса. */
+    void ReplacePageHost(u64 program_id, uint8_t *data, size_t size, const runx::web_arg::Block &block) {
+        const auto pid = static_cast<unsigned long>(program_id);
+        char host[runx::web_arg::HostTextMax];
+        if (!runx::web_arg::CopyHost(data, size, block, host, sizeof(host))) {
+            return;
+        }
+
+        const runx::HostDecision decision = runx::g_host_rules.Decide(host, std::strlen(host));
+        const runx::web_arg::ReplaceReport report = runx::web_arg::ReplacePageHost(data, size, block, ResolvePageHost, nullptr);
+        const char *replacement = decision.type == runx::HostDecisionType::Replace ? decision.replacement : "";
+        const auto old_length = static_cast<unsigned>(report.old_length);
+        const auto capacity = static_cast<unsigned>(report.capacity);
+        switch (report.status) {
+            case runx::web_arg::ReplaceStatus::Replaced:
+                ams::runx::LogLine("Процесс %016lx, адрес страницы: имя сервера %s заменено на %s по правилу из hosts.txt. Адрес был %u знаков, стал %u, запись %u знаков, запас %u",
+                                   pid, host, replacement, old_length, static_cast<unsigned>(report.new_length), capacity,
+                                   static_cast<unsigned>(capacity > report.new_length + 1 ? capacity - report.new_length - 1 : 0));
+                break;
+            case runx::web_arg::ReplaceStatus::TooLong:
+                ams::runx::LogLine("Процесс %016lx, адрес страницы: имя сервера %s не заменено: новое имя %s длиннее на %u знаков, адрес %u знаков не помещается в запись %u знаков. Адрес передан апплету прежним",
+                                   pid, host, replacement, static_cast<unsigned>(report.delta), old_length, capacity);
+                break;
+            case runx::web_arg::ReplaceStatus::Kept:
+                ams::runx::LogLine("Процесс %016lx, адрес страницы: имя сервера %s оставлено прежним: правила замены в hosts.txt для него нет", pid, host);
+                break;
+            case runx::web_arg::ReplaceStatus::NotStorage:
+            case runx::web_arg::ReplaceStatus::NotAddress:
+            case runx::web_arg::ReplaceStatus::NoTerminator:
+                /* Структура уже описана строками выше. */
+                break;
+        }
+    }
+
+}
+
+/* Пишет в журнал структуру блока данных апплета и возвращает разбор. Адреса записываются без параметров
+   запроса, остальные данные не записываются: в блоке могут лежать идентификаторы пользователя консоли. */
+runx::web_arg::Block LogStorage(u64 program_id, StorageOrigin origin, const u8 *data, size_t size) {
     const auto pid = static_cast<unsigned long>(program_id);
     const auto bytes = static_cast<unsigned>(size);
 
     /* Первый блок у библиотечного апплета: общие аргументы, 0x20 байт. */
     constexpr size_t CommonArgumentsSize = 0x20;
+    runx::web_arg::Block block{};
+    block.layout = runx::web_arg::Layout::TooSmallForHeader;
     if (size == CommonArgumentsSize) {
         ams::runx::LogLine("Процесс %016lx, %s блок: общие аргументы апплета, версия %u, размер %u, версия API %u",
                            pid, StorageOriginName(origin),
                            static_cast<unsigned>(runx::web_arg::Read32(data)),
                            static_cast<unsigned>(runx::web_arg::Read32(data + 4)),
                            static_cast<unsigned>(runx::web_arg::Read32(data + 8)));
-        return;
+        return block;
     }
 
-    const runx::web_arg::Block block = runx::web_arg::Parse(data, size);
-    ams::runx::LogLine("Процесс %016lx, %s блок: %u байт, аргументы запуска: записей объявлено %u, вид апплета %u, разбор: %s",
+    block = runx::web_arg::Parse(data, size);
+    if (block.layout != runx::web_arg::Layout::Ok) {
+        /* Блок не читается как хранилище аргументов веб-апплета: у браузера привязки (0100000000001013) свой
+           формат (проверка 0.2.8: 4264 байт, первая запись вышла за границы). Описывается только структура:
+           где лежат строки и какова их схема. Замена в таком блоке не делается. */
+        ams::runx::LogLine("Процесс %016lx, %s блок: %u байт, это не хранилище аргументов веб-апплета: первые 8 байт как поля %u и %u, разбор остановлен на записи %u (тип 0x%x, размер 0x%x, смещение заголовка %u)",
+                           pid, StorageOriginName(origin), bytes,
+                           static_cast<unsigned>(runx::web_arg::Read16(data)), static_cast<unsigned>(runx::web_arg::Read32(data + 4)),
+                           static_cast<unsigned>(block.stop_index), static_cast<unsigned>(block.stop_type),
+                           static_cast<unsigned>(block.stop_size), static_cast<unsigned>(block.stop_offset));
+        runx::web_arg::TextRun runs[runx::web_arg::TextRunMax];
+        const size_t count = runx::web_arg::FindTextRuns(data, size, runs, runx::web_arg::TextRunMax);
+        for (size_t index = 0; index < count; index++) {
+            LogTextRun(program_id, index, runs[index], data);
+        }
+        if (count == runx::web_arg::TextRunMax) {
+            ams::runx::LogLine("Процесс %016lx, текст блока: описаны первые %u фрагментов, остальные не описываются", pid, static_cast<unsigned>(count));
+        }
+        return block;
+    }
+
+    ams::runx::LogLine("Процесс %016lx, %s блок: %u байт, аргументы запуска: записей %u, вид апплета %u, разбор: записи уложились в блок",
                        pid, StorageOriginName(origin), bytes,
-                       static_cast<unsigned>(block.declared_count), static_cast<unsigned>(block.kind),
-                       LayoutName(block.layout));
+                       static_cast<unsigned>(block.declared_count), static_cast<unsigned>(block.kind));
 
     for (size_t index = 0; index < block.entry_count; index++) {
-        const runx::web_arg::Entry &entry = block.entries[index];
-        char text[runx::web_arg::AddressTextMax];
-        switch (runx::web_arg::Describe(data + entry.offset, entry.size, text, sizeof(text))) {
-            case runx::web_arg::Text::Address:
-                ams::runx::LogLine("Процесс %016lx, запись %u: тип 0x%x, размер %u, адрес без параметров запроса: %s",
-                                   pid, static_cast<unsigned>(index + 1), static_cast<unsigned>(entry.type),
-                                   static_cast<unsigned>(entry.size), text);
-                break;
-            case runx::web_arg::Text::NotAddress:
-                ams::runx::LogLine("Процесс %016lx, запись %u: тип 0x%x, размер %u, текст без схемы адреса (не записывается)",
-                                   pid, static_cast<unsigned>(index + 1), static_cast<unsigned>(entry.type),
-                                   static_cast<unsigned>(entry.size));
-                break;
-            case runx::web_arg::Text::NotPrintable:
-                ams::runx::LogLine("Процесс %016lx, запись %u: тип 0x%x, размер %u, бинарные данные (не записываются)",
-                                   pid, static_cast<unsigned>(index + 1), static_cast<unsigned>(entry.type),
-                                   static_cast<unsigned>(entry.size));
-                break;
-            case runx::web_arg::Text::Empty:
-                ams::runx::LogLine("Процесс %016lx, запись %u: тип 0x%x, размер %u, пусто",
-                                   pid, static_cast<unsigned>(index + 1), static_cast<unsigned>(entry.type),
-                                   static_cast<unsigned>(entry.size));
-                break;
-        }
+        LogEntry(program_id, index, block.entries[index], data);
     }
+    return block;
 }
 
 namespace {
@@ -156,8 +283,12 @@ Result StorageAccessorImpl::Read(s64 offset, const ams::sf::OutAutoSelectBuffer 
         std::unique_ptr<u8[]> snapshot = std::make_unique<u8[]>(static_cast<size_t>(total));
         if (snapshot) {
             R_TRY(ShimResult(m_client_info.program_id.value, "Read", runxStorageRead_sfMitm(std::addressof(m_object), 0, snapshot.get(), static_cast<size_t>(total))));
-            LogStorage(m_client_info.program_id.value, m_origin, snapshot.get(), static_cast<size_t>(total));
-            m_snapshot_size = static_cast<size_t>(total);
+            /* Блок разобран для журнала, и в копии имя сервера в адресе страницы заменено по правилам hosts.txt.
+               Апплет читает дальше уже из копии. */
+            const size_t total_size = static_cast<size_t>(total);
+            const runx::web_arg::Block block = LogStorage(m_client_info.program_id.value, m_origin, snapshot.get(), total_size);
+            ReplacePageHost(m_client_info.program_id.value, snapshot.get(), total_size, block);
+            m_snapshot_size = total_size;
             m_snapshot = std::move(snapshot);
 
             const bool inside = offset >= 0 && static_cast<u64>(offset) <= m_snapshot_size
@@ -204,7 +335,7 @@ Result LibraryAppletSelfAccessorImpl::PopStorage(ams::sf::Out<ams::sf::SharedPoi
     ::Service out_tmp;
     R_TRY(ReadForwardedObjectResponse(std::addressof(out_tmp), std::addressof(m_object)));
 
-    ams::runx::LogLine("Процесс %016lx: получен %s блок данных апплета, содержимое будет разобрано при первом чтении",
+    ams::runx::LogLine("Процесс %016lx: получен %s блок данных апплета, при первом чтении блок разбирается для журнала, имя сервера в адресе страницы заменяется по правилам hosts.txt",
                        pid, StorageOriginName(origin));
 
     if (!EmplaceWrappedObject<IStorage, StorageImpl>(out, std::addressof(out_tmp), m_session, m_client_info, origin)) {

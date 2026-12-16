@@ -18,6 +18,7 @@
 #include "../runx_module/source/runx_web_arg.hpp"
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 using namespace ams::runx::web_arg;
 
@@ -26,6 +27,191 @@ static void check(bool ok, const char *what) { if (!ok) { failures++; std::print
 
 static void put16(std::vector<uint8_t> &b, uint16_t v) { b.push_back(v & 0xFF); b.push_back(v >> 8); }
 static void put32(std::vector<uint8_t> &b, uint32_t v) { put16(b, v & 0xFFFF); put16(b, v >> 16); }
+
+static const char * const NintendoHost = "accounts.nintendo.com";
+static const char *g_replacement = "runx.91.199.147.209.sslip.io";
+
+/* Решение по имени для проверки: только точное совпадение с именем Nintendo заменяется. */
+static HostRule Resolve(void *, const char *host, size_t host_size, const char **out) {
+    if (host_size == std::strlen(NintendoHost) && std::memcmp(host, NintendoHost, host_size) == 0) {
+        *out = g_replacement;
+        return HostRule::Replace;
+    }
+    return HostRule::Keep;
+}
+
+/* Хранилище аргументов: вид апплета 2 (вход в аккаунт), запись типа 0x1A размером 1 и запись адреса. */
+static std::vector<uint8_t> MakeStorage(const char *url, size_t capacity) {
+    std::vector<uint8_t> b;
+    put16(b, 2); put16(b, 0); put32(b, 2);
+    put16(b, 0x1A); put16(b, 1); put32(b, 0); b.push_back(1);
+    put16(b, 0x1); put16(b, static_cast<uint16_t>(capacity)); put32(b, 0);
+    const size_t start = b.size();
+    for (const char *p = url; *p; p++) b.push_back(static_cast<uint8_t>(*p));
+    while (b.size() - start < capacity) b.push_back(0);
+    return b;
+}
+
+static const char *UrlOf(const std::vector<uint8_t> &b) {
+    return reinterpret_cast<const char *>(b.data() + HeaderSize + EntryHeaderSize + 1 + EntryHeaderSize);
+}
+
+static bool SameAs(std::vector<uint8_t> actual, const char *expected, size_t capacity) {
+    std::vector<uint8_t> want = MakeStorage(expected, capacity);
+    return actual.size() == want.size() && std::memcmp(actual.data(), want.data(), want.size()) == 0;
+}
+
+static void TestReplacement() {
+    const char *url = "https://accounts.nintendo.com/connect/1.0.0/authorize?state=abc";
+    const char *expected = "https://runx.91.199.147.209.sslip.io/connect/1.0.0/authorize?state=abc";
+    const size_t length = std::strlen(url);
+    const ptrdiff_t delta = static_cast<ptrdiff_t>(std::strlen(g_replacement)) - static_cast<ptrdiff_t>(std::strlen(NintendoHost));
+    const size_t capacity = length + 40;
+
+    /* Новое имя длиннее: хвост сдвигается, запись в конце дополнена нулями, прочие записи не тронуты. */
+    std::vector<uint8_t> b = MakeStorage(url, capacity);
+    std::vector<uint8_t> original = b;
+    char host[HostTextMax];
+    check(CopyHost(b.data(), b.size(), Parse(b.data(), b.size()), host, sizeof(host)) && std::strcmp(host, NintendoHost) == 0, "имя сервера из адреса скопировано");
+    Block block = Parse(b.data(), b.size());
+    ReplaceReport report = ReplacePageHost(b.data(), b.size(), block, Resolve, nullptr);
+    check(report.status == ReplaceStatus::Replaced && report.old_length == length && report.new_length == std::strlen(expected)
+          && report.capacity == capacity && report.delta == delta, "длинное имя: отчёт о замене");
+    check(std::strcmp(UrlOf(b), expected) == 0, "длинное имя: адрес после замены");
+    check(SameAs(b, expected, capacity), "длинное имя: блок совпадает с образцом, включая нули после строки");
+    check(b[HeaderSize + EntryHeaderSize] == 1 && b[HeaderSize + EntryHeaderSize + 1 + EntryHeaderSize + 8 + report.new_length] == 0, "длинное имя: соседняя запись и завершающий ноль");
+    check(std::memcmp(b.data(), original.data(), HeaderSize + EntryHeaderSize + 1 + EntryHeaderSize) == 0, "длинное имя: заголовки и соседняя запись не изменились");
+    (void)block;
+
+    /* Ровно помещается: нуль встаёт на последний байт записи. */
+    std::vector<uint8_t> exact = MakeStorage(url, static_cast<size_t>(static_cast<ptrdiff_t>(length) + delta + 1));
+    report = ReplacePageHost(exact.data(), exact.size(), Parse(exact.data(), exact.size()), Resolve, nullptr);
+    check(report.status == ReplaceStatus::Replaced && exact[exact.size() - 1] == 0 && exact[exact.size() - 2] == 'c', "новое имя помещается впритык");
+
+    /* Не помещается ни на знак: адрес остаётся прежним, блок побайтно не меняется. */
+    std::vector<uint8_t> tight = MakeStorage(url, static_cast<size_t>(static_cast<ptrdiff_t>(length) + delta));
+    std::vector<uint8_t> tight_original = tight;
+    report = ReplacePageHost(tight.data(), tight.size(), Parse(tight.data(), tight.size()), Resolve, nullptr);
+    check(report.status == ReplaceStatus::TooLong && std::strcmp(UrlOf(tight), url) == 0 && tight == tight_original, "новое имя не помещается: адрес не тронут");
+
+    /* Имя короче: хвост сдвигается влево, после нуля не остаётся прежних знаков. */
+    g_replacement = "runx.test";
+    std::vector<uint8_t> shorter = MakeStorage("https://accounts.nintendo.com/a/b?c=d", 64);
+    report = ReplacePageHost(shorter.data(), shorter.size(), Parse(shorter.data(), shorter.size()), Resolve, nullptr);
+    check(report.status == ReplaceStatus::Replaced && report.delta < 0 && SameAs(shorter, "https://runx.test/a/b?c=d", 64), "короткое имя: блок совпадает с образцом");
+    g_replacement = "runx.91.199.147.209.sslip.io";
+
+    /* Имя той же длины. */
+    const std::string same(std::strlen(NintendoHost), 'b');
+    g_replacement = same.c_str();
+    std::vector<uint8_t> equal = MakeStorage(url, capacity);
+    report = ReplacePageHost(equal.data(), equal.size(), Parse(equal.data(), equal.size()), Resolve, nullptr);
+    check(report.status == ReplaceStatus::Replaced && report.delta == 0 && SameAs(equal, ("https://" + same + "/connect/1.0.0/authorize?state=abc").c_str(), capacity), "имя той же длины");
+    g_replacement = "runx.91.199.147.209.sslip.io";
+
+    /* Порт, адрес без пути, то же имя внутри параметров запроса (адрес возврата не трогается). */
+    std::vector<uint8_t> port = MakeStorage("https://accounts.nintendo.com:8443/x?y=1", 64);
+    ReplacePageHost(port.data(), port.size(), Parse(port.data(), port.size()), Resolve, nullptr);
+    check(std::strcmp(UrlOf(port), "https://runx.91.199.147.209.sslip.io:8443/x?y=1") == 0, "имя с портом");
+    std::vector<uint8_t> bare = MakeStorage("https://accounts.nintendo.com", 48);
+    ReplacePageHost(bare.data(), bare.size(), Parse(bare.data(), bare.size()), Resolve, nullptr);
+    check(SameAs(bare, "https://runx.91.199.147.209.sslip.io", 48), "адрес из одного имени");
+    std::vector<uint8_t> query = MakeStorage("https://accounts.nintendo.com/a?r=https://accounts.nintendo.com/cb", 96);
+    ReplacePageHost(query.data(), query.size(), Parse(query.data(), query.size()), Resolve, nullptr);
+    check(std::strcmp(UrlOf(query), "https://runx.91.199.147.209.sslip.io/a?r=https://accounts.nintendo.com/cb") == 0, "имя внутри параметров запроса не меняется");
+
+    /* Две записи адреса: меняется только первая, вторая побайтно прежняя. */
+    std::vector<uint8_t> twice = MakeStorage(url, 96);
+    twice[0] = 3;
+    const size_t second = twice.size();
+    put16(twice, 0x1); put16(twice, 96); put32(twice, 0);
+    for (const char *p = url; *p; p++) twice.push_back(static_cast<uint8_t>(*p));
+    while (twice.size() - second < EntryHeaderSize + 96) twice.push_back(0);
+    std::vector<uint8_t> twice_original = twice;
+    report = ReplacePageHost(twice.data(), twice.size(), Parse(twice.data(), twice.size()), Resolve, nullptr);
+    check(report.status == ReplaceStatus::Replaced && std::strcmp(UrlOf(twice), expected) == 0
+          && std::memcmp(twice.data() + second, twice_original.data() + second, twice.size() - second) == 0, "две записи адреса: заменена первая");
+
+    /* Повторная замена того же блока ничего не делает. */
+    std::vector<uint8_t> again = b;
+    report = ReplacePageHost(again.data(), again.size(), Parse(again.data(), again.size()), Resolve, nullptr);
+    check(report.status == ReplaceStatus::Kept && again == b, "повторная замена не меняет блок");
+
+    /* Всё, что вызывает сомнение, оставляет блок побайтно прежним. */
+    struct Case { const char *name; const char *url; ReplaceStatus status; };
+    const Case cases[] = {
+        {"обычный http", "http://accounts.nintendo.com/x", ReplaceStatus::NotAddress},
+        {"имя без правил замены", "https://example.org/x", ReplaceStatus::Kept},
+        {"имя с посторонним началом", "https://xaccounts.nintendo.com/", ReplaceStatus::Kept},
+        {"имя с данными пользователя", "https://user@accounts.nintendo.com/", ReplaceStatus::NotAddress},
+        {"имя со служебным знаком", "https://accounts.nintendo.com\\/x", ReplaceStatus::NotAddress},
+        {"адрес без имени", "https:///path", ReplaceStatus::NotAddress},
+        {"другая схема", "ftp://accounts.nintendo.com/x", ReplaceStatus::NotAddress},
+    };
+    for (const Case &item : cases) {
+        std::vector<uint8_t> c = MakeStorage(item.url, 64);
+        std::vector<uint8_t> before = c;
+        report = ReplacePageHost(c.data(), c.size(), Parse(c.data(), c.size()), Resolve, nullptr);
+        check(report.status == item.status && c == before, item.name);
+    }
+
+    /* Строка без нуля в записи. */
+    std::vector<uint8_t> unterminated = MakeStorage("https://accounts.nintendo.com/xxxxxxxx", 40);
+    std::memset(unterminated.data() + HeaderSize + EntryHeaderSize + 1 + EntryHeaderSize, 'x', 40);
+    std::vector<uint8_t> filled = unterminated;
+    report = ReplacePageHost(unterminated.data(), unterminated.size(), Parse(unterminated.data(), unterminated.size()), Resolve, nullptr);
+    check(report.status == ReplaceStatus::NoTerminator && unterminated == filled, "строка адреса не закончена нулём");
+
+    /* Блок, разобранный не полностью, и блок без записи адреса. */
+    std::vector<uint8_t> broken = MakeStorage(url, capacity);
+    broken[HeaderSize + EntryHeaderSize + 1 + 2] = 0xFF; /* Размер записи адреса больше блока. */
+    std::vector<uint8_t> broken_original = broken;
+    report = ReplacePageHost(broken.data(), broken.size(), Parse(broken.data(), broken.size()), Resolve, nullptr);
+    check(report.status == ReplaceStatus::NotStorage && broken == broken_original, "блок с записью за границами не трогается");
+    std::vector<uint8_t> empty(8, 0);
+    report = ReplacePageHost(empty.data(), empty.size(), Parse(empty.data(), empty.size()), Resolve, nullptr);
+    check(report.status == ReplaceStatus::NotAddress, "блок без записей");
+    report = ReplacePageHost(b.data(), b.size(), Parse(b.data(), b.size()), nullptr, nullptr);
+    check(report.status == ReplaceStatus::NotStorage, "нет решающей функции");
+    check(!CopyHost(broken.data(), broken.size(), Parse(broken.data(), broken.size()), host, sizeof(host)) && host[0] == '\0', "имя не копируется из неполного блока");
+    check(CopyHost(port.data(), port.size(), Parse(port.data(), port.size()), host, 8) == false, "имя не помещается в буфер");
+}
+
+static void TestDiagnostics() {
+    /* Остановка разбора: номер, тип, размер и смещение записи. */
+    std::vector<uint8_t> b;
+    put16(b, 3); put16(b, 0); put32(b, 0);
+    put16(b, 0x6874); put16(b, 0x7074); put32(b, 0);
+    for (int i = 0; i < 8; i++) b.push_back(0x61);
+    Block block = Parse(b.data(), b.size());
+    check(block.layout == Layout::EntryDataOutside && block.stop_index == 1 && block.stop_type == 0x6874 && block.stop_size == 0x7074 && block.stop_offset == HeaderSize,
+          "остановка: поля записи, на которой разбор прекратился");
+    std::vector<uint8_t> header_only(b.begin(), b.begin() + 16);
+    block = Parse(header_only.data(), header_only.size());
+    check(block.layout == Layout::EntryDataOutside && block.stop_index == 1 && block.entry_count == 0, "остановка на первой записи: разобранных записей нет");
+    block = Parse(b.data(), 12);
+    check(block.layout == Layout::EntryHeaderOutside && block.stop_index == 1 && block.stop_offset == 8, "остановка: заголовок записи за границами");
+
+    /* Карта текста блока, который не является хранилищем аргументов. */
+    std::vector<uint8_t> raw;
+    put32(raw, 7); put32(raw, 0);
+    const char *address = "https://accounts.nintendo.com/connect/1.0.0/authorize?session=secret";
+    for (const char *p = address; *p; p++) raw.push_back(static_cast<uint8_t>(*p));
+    raw.push_back(0);
+    while (raw.size() < 0x80) raw.push_back(0);
+    for (int i = 0; i < 0x20; i++) raw.push_back(0xAB);
+    for (const char *p = "ab"; *p; p++) raw.push_back(static_cast<uint8_t>(*p));
+    raw.push_back(0);
+    for (const char *p = "tail"; *p; p++) raw.push_back(static_cast<uint8_t>(*p)); /* До конца блока, без нуля. */
+    TextRun runs[TextRunMax];
+    const size_t count = FindTextRuns(raw.data(), raw.size(), runs, TextRunMax);
+    char text[AddressTextMax];
+    check(count == 2 && runs[0].offset == 8 && runs[0].length == std::strlen(address) && runs[0].terminated, "карта текста: адрес с нулём");
+    check(runs[1].offset == 0x80 + 0x20 + 3 && runs[1].length == 4 && !runs[1].terminated, "карта текста: фрагмент до конца блока");
+    check(Describe(raw.data() + runs[0].offset, runs[0].length, text, sizeof(text)) == Text::Address
+          && std::strcmp(text, "https://accounts.nintendo.com/connect/1.0.0/authorize") == 0, "карта текста: параметры запроса отрезаны");
+    check(FindTextRuns(raw.data(), raw.size(), runs, 1) == 1 && FindTextRuns(nullptr, 8, runs, TextRunMax) == 0, "карта текста: предел числа фрагментов и нулевые данные");
+}
 
 int main() {
     /* Синтетический блок: вид апплета 2 (вход в аккаунт), адрес с параметрами и запись с бинарными данными. */
@@ -41,7 +227,7 @@ int main() {
 
     Block block = Parse(b.data(), b.size());
     check(block.layout == Layout::Ok, "разбор синтетического блока");
-    check(block.declared_count == 2 && block.kind == 2 && block.entry_count == 2, "заголовок");
+    check(block.declared_count == 2 && block.kind == 2 && block.entry_count == 2 && block.stop_index == 0, "заголовок");
     check(block.entries[0].type == 1 && block.entries[0].size == url_length && block.entries[0].offset == 16, "запись 1");
     check(block.entries[1].type == 0xE && block.entries[1].size == 16 && block.entries[1].offset == 24 + url_length, "запись 2");
 
@@ -60,6 +246,10 @@ int main() {
     std::vector<uint8_t> zero(8, 0);
     check(Parse(zero.data(), zero.size()).layout == Layout::Ok, "блок без записей");
     check(Describe(reinterpret_cast<const uint8_t *>(url), 256, text, 12) == Text::Address && std::strlen(text) == 11, "длина описания ограничена");
+
+    /* Замена имени сервера в адресе страницы. */
+    TestReplacement();
+    TestDiagnostics();
 
     std::printf(failures == 0 ? "все проверки пройдены\n" : "ошибок: %d\n", failures);
     return failures == 0 ? 0 : 1;

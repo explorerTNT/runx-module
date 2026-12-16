@@ -910,7 +910,7 @@ void Main() {
                                   static_cast<unsigned>(applet_result.GetModule()), static_cast<unsigned>(applet_result.GetDescription()));
                 } else {
                     StartAppletServerThread();
-                    runx::LogLine("Флаг web-applet.flag: служба appletAE перехватывается для веб-апплета, данные запуска разбираются для журнала, ничего не заменяется");
+                    runx::LogLine("Флаг web-applet.flag: служба appletAE перехватывается для веб-апплета, при первом чтении данных запуска имя сервера в адресе страницы заменяется по правилу из hosts.txt");
                 }
             }
         }

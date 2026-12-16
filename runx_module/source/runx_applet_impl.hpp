@@ -243,9 +243,9 @@ namespace ams::runx::applet::sf::impl {
 
     static_assert(ams::runx::applet::sf::IsIAppletProxiesService<AppletProxiesServiceImpl>);
 
-    /* Пишет в журнал структуру блока данных апплета. Адреса записываются без параметров запроса,
-       остальные данные не записываются: в блоке могут лежать идентификаторы пользователя консоли. */
-    void LogStorage(u64 program_id, StorageOrigin origin, const u8 *data, size_t size);
+    /* Пишет в журнал структуру блока данных апплета и возвращает разбор. Адреса записываются без параметров
+       запроса, остальные данные не записываются: в блоке могут лежать идентификаторы пользователя консоли. */
+    runx::web_arg::Block LogStorage(u64 program_id, StorageOrigin origin, const u8 *data, size_t size);
 
 }
 
