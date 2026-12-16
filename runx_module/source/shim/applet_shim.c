@@ -26,7 +26,7 @@ Result runxStorageWrite_sfMitm(Service *s, s64 offset, const void *buffer, size_
     } in = {offset};
 
     return serviceMitmDispatchIn(s, 10, in,
-                                 .buffer_attrs = {SfBufferAttr_In | SfBufferAttr_HipcMapAlias},
+                                 .buffer_attrs = {SfBufferAttr_In | SfBufferAttr_HipcAutoSelect},
                                  .buffers = {{buffer, size}});
 }
 
@@ -36,6 +36,6 @@ Result runxStorageRead_sfMitm(Service *s, s64 offset, void *buffer, size_t size)
     } in = {offset};
 
     return serviceMitmDispatchIn(s, 11, in,
-                                 .buffer_attrs = {SfBufferAttr_Out | SfBufferAttr_HipcMapAlias},
+                                 .buffer_attrs = {SfBufferAttr_Out | SfBufferAttr_HipcAutoSelect},
                                  .buffers = {{buffer, size}});
 }

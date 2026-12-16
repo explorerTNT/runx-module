@@ -88,9 +88,31 @@ void LogStorage(u64 program_id, StorageOrigin origin, const u8 *data, size_t siz
     }
 }
 
+namespace {
+
+    /* Результат своего запроса к настоящей службе. Ошибка пишется в журнал и превращается в передачу запроса
+       клиента службе без обработки: у этих команд нет дескрипторов, библиотека передаёт сохранённую копию
+       запроса, и браузер получает данные настоящей службы. Так ошибка в чтении блока не закрывает сеанс
+       и не роняет апплет (в сборке 0.2.7 отказ на чтении уронил браузер). */
+    constexpr Result ShimResult(u64 program_id, const char *command, Result result) {
+        if (R_FAILED(result)) {
+            ams::runx::LogLine("Процесс %016lx, доступ к блоку: настоящий запрос команды %s не удался, ошибка %u-%u. Запрос клиента передаётся службе без обработки",
+                               static_cast<unsigned long>(program_id), command,
+                               static_cast<unsigned>(result.GetModule()), static_cast<unsigned>(result.GetDescription()));
+            return sm::mitm::ResultShouldForwardToSession();
+        }
+        return ResultSuccess();
+    }
+
+}
+
 Result StorageAccessorImpl::GetSize(ams::sf::Out<s64> out) {
     RUNX_TRACE("доступ к блоку", "GetSize");
-    R_RETURN(runxStorageGetSize_sfMitm(std::addressof(m_object), out.GetPointer()));
+
+    s64 size = 0;
+    R_TRY(ShimResult(m_client_info.program_id.value, "GetSize", runxStorageGetSize_sfMitm(std::addressof(m_object), std::addressof(size))));
+    out.SetValue(size);
+    R_SUCCEED();
 }
 
 Result StorageAccessorImpl::Write(s64 offset, const ams::sf::InAutoSelectBuffer &buffer) {
@@ -100,7 +122,8 @@ Result StorageAccessorImpl::Write(s64 offset, const ams::sf::InAutoSelectBuffer 
     m_snapshot.reset();
     m_snapshot_size = 0;
 
-    R_RETURN(runxStorageWrite_sfMitm(std::addressof(m_object), offset, buffer.GetPointer(), buffer.GetSize()));
+    R_TRY(ShimResult(m_client_info.program_id.value, "Write", runxStorageWrite_sfMitm(std::addressof(m_object), offset, buffer.GetPointer(), buffer.GetSize())));
+    R_SUCCEED();
 }
 
 Result StorageAccessorImpl::Read(s64 offset, const ams::sf::OutAutoSelectBuffer &buffer) {
@@ -128,11 +151,11 @@ Result StorageAccessorImpl::Read(s64 offset, const ams::sf::OutAutoSelectBuffer 
     /* Первое чтение: небольшой блок копируется целиком и один раз разбирается для журнала.
        Копия не понадобилась (памяти нет или блок крупнее лимита): чтение идёт настоящей службе. */
     s64 total = 0;
-    R_TRY(runxStorageGetSize_sfMitm(std::addressof(m_object), std::addressof(total)));
+    R_TRY(ShimResult(m_client_info.program_id.value, "GetSize", runxStorageGetSize_sfMitm(std::addressof(m_object), std::addressof(total))));
     if (total >= 0 && static_cast<u64>(total) <= SnapshotSizeMax && static_cast<u64>(total) > 0) {
         std::unique_ptr<u8[]> snapshot = std::make_unique<u8[]>(static_cast<size_t>(total));
         if (snapshot) {
-            R_TRY(runxStorageRead_sfMitm(std::addressof(m_object), 0, snapshot.get(), static_cast<size_t>(total)));
+            R_TRY(ShimResult(m_client_info.program_id.value, "Read", runxStorageRead_sfMitm(std::addressof(m_object), 0, snapshot.get(), static_cast<size_t>(total))));
             LogStorage(m_client_info.program_id.value, m_origin, snapshot.get(), static_cast<size_t>(total));
             m_snapshot_size = static_cast<size_t>(total);
             m_snapshot = std::move(snapshot);
@@ -146,7 +169,8 @@ Result StorageAccessorImpl::Read(s64 offset, const ams::sf::OutAutoSelectBuffer 
         }
     }
 
-    R_RETURN(runxStorageRead_sfMitm(std::addressof(m_object), offset, buffer.GetPointer(), buffer.GetSize()));
+    R_TRY(ShimResult(m_client_info.program_id.value, "Read", runxStorageRead_sfMitm(std::addressof(m_object), offset, buffer.GetPointer(), buffer.GetSize())));
+    R_SUCCEED();
 }
 
 Result StorageImpl::Open(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorageAccessor>> out) {
