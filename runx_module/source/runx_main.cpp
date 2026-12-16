@@ -409,6 +409,30 @@ bool WaitForMitmServices() {
     }
 }
 
+/* Ждёт, пока настоящая служба appletAE не зарегистрируется в sm, но не дольше 30 секунд. Модуль запускается раньше,
+   чем менеджер апплетов успевает объявить эту службу. Пока модуль ждёт, клиенты работают с настоящей службой напрямую. */
+bool WaitForAppletService() {
+    constexpr TimeSpan WaitBudget = TimeSpan::FromSeconds(30);
+    constexpr TimeSpan PollPeriod = TimeSpan::FromMilliSeconds(200);
+
+    TimeSpan waited = TimeSpan::FromSeconds(0);
+    while (true) {
+        bool registered = false;
+        const Result result = sm::HasService(std::addressof(registered), runx::MitmAppletServiceName);
+        if (R_SUCCEEDED(result) && registered) {
+            return true;
+        }
+        if (waited >= WaitBudget) {
+            runx::LogLine("Служба appletAE не зарегистрировалась в sm за 30 секунд (ошибка проверки: %u-%u). Перехват для веб-апплета не ставится",
+                          static_cast<unsigned>(result.GetModule()), static_cast<unsigned>(result.GetDescription()));
+            return false;
+        }
+
+        os::SleepThread(PollPeriod);
+        waited += PollPeriod;
+    }
+}
+
 /* Флаги пропуска перехвата: с ними соответствующая служба не перехватывается, модуль работает с остальными. */
 constexpr const char *SkipFlagPathFormat = "%s:/atmosphere/config/runx-module/%s";
 
@@ -587,6 +611,24 @@ void Main() {
         return;
     }
 
+    /* Служба appletAE нужна только с флагом web-applet.flag. Она регистрируется в sm позже службы ssl, поэтому
+       ждём её отдельно. Сторож останавливается на время ожидания, как при отложенной активации: его срок
+       отсчитывается от запуска модуля и вышел бы, пока перехвата ещё нет. Перехвата в этот момент нет никакого. */
+    bool has_applet_service = false;
+    if (HasConfigFlag("web-applet.flag")) {
+        runx::StopWatchdog();
+        has_applet_service = WaitForAppletService();
+
+        runx::MarkModuleStart();
+        const Result restart_result = runx::StartWatchdog();
+        if (R_FAILED(restart_result)) {
+            runx::LogLine("Не удалось повторно запустить предохранитель: ошибка %u-%u. Модуль выключен, перехват не регистрируется",
+                          static_cast<unsigned>(restart_result.GetModule()), static_cast<unsigned>(restart_result.GetDescription()));
+            FinishWithoutMitm();
+            return;
+        }
+    }
+
     /* Потоки обслуживания создаются до регистрации перехвата: если их создать не удалось, модуль завершается,
        пока клиенты от него не зависят. */
     const Result threads_result = CreateServerThreads();
@@ -630,6 +672,22 @@ void Main() {
             system_result = g_server_manager_for_system.RegisterMitmServer<SslServiceImpl>(
                 PortIndex_SslSystemMitm, MitmSslSystemServiceName);
         }
+
+        /* Перехват службы appletAE для веб-апплета включается только флагом web-applet.flag: без флага модуль
+           не задаёт диспетчеру служб ни одного лишнего вопроса, домашнее меню и остальные апплеты работают
+           как без модуля. Служба уже дождана, регистрируется до запуска обслуживания, как и перехват ssl,
+           под той же блокировкой с предохранителем. Неудача не мешает перехвату ssl: данные запуска
+           веб-апплета просто не разбираются. */
+        if (has_applet_service) {
+            const Result applet_result = g_server_manager_for_user.RegisterMitmServer<ams::runx::applet::sf::impl::AppletProxiesServiceImpl>(
+                PortIndex_AppletMitm, MitmAppletServiceName);
+            if (R_FAILED(applet_result)) {
+                runx::LogLine("Не удалось зарегистрировать перехват appletAE: ошибка %u-%u. Данные запуска веб-апплета не разбираются",
+                              static_cast<unsigned>(applet_result.GetModule()), static_cast<unsigned>(applet_result.GetDescription()));
+            } else {
+                runx::LogLine("Флаг web-applet.flag: служба appletAE перехватывается для веб-апплета, данные запуска разбираются для журнала, ничего не заменяется");
+            }
+        }
     }
 
     if (R_FAILED(user_result)) {
@@ -643,32 +701,6 @@ void Main() {
         /* Перехват ssl уже работает, поэтому модуль продолжает обслуживать его один. */
         runx::LogLine("Не удалось зарегистрировать перехват ssl:s: ошибка %u-%u. Модуль работает только с ssl",
                       static_cast<unsigned>(system_result.GetModule()), static_cast<unsigned>(system_result.GetDescription()));
-    }
-
-    /* Перехват службы appletAE для веб-апплета включается только флагом web-applet.flag: без флага модуль
-       не задаёт диспетчеру служб ни одного лишнего вопроса, домашнее меню и остальные апплеты работают
-       как без модуля. Регистрируется до запуска обслуживания, как и перехват ssl. Неудача не мешает
-       перехвату ssl: данные запуска веб-апплета просто не разбираются. */
-    bool has_applet_mitm = false;
-    if (HasConfigFlag("web-applet.flag")) {
-        bool service_registered = false;
-        const Result has_result = sm::HasService(std::addressof(service_registered), MitmAppletServiceName);
-        if (R_FAILED(has_result) || !service_registered) {
-            runx::LogLine("Флаг web-applet.flag найден, но служба appletAE не зарегистрирована в sm (ошибка %u-%u). Перехват для веб-апплета не ставится",
-                          static_cast<unsigned>(has_result.GetModule()), static_cast<unsigned>(has_result.GetDescription()));
-        } else {
-            const Result applet_result = g_server_manager_for_user.RegisterMitmServer<ams::runx::applet::sf::impl::AppletProxiesServiceImpl>(
-                PortIndex_AppletMitm, MitmAppletServiceName);
-            has_applet_mitm = R_SUCCEEDED(applet_result);
-            if (R_FAILED(applet_result)) {
-                runx::LogLine("Не удалось зарегистрировать перехват appletAE: ошибка %u-%u. Данные запуска веб-апплета не разбираются",
-                              static_cast<unsigned>(applet_result.GetModule()), static_cast<unsigned>(applet_result.GetDescription()));
-            }
-        }
-
-        if (has_applet_mitm) {
-            runx::LogLine("Флаг web-applet.flag: служба appletAE перехватывается для веб-апплета, данные запуска разбираются для журнала, ничего не заменяется");
-        }
     }
 
     /* Обслуживание запускается сразу после регистрации. Вопросы диспетчера служб до этого момента
