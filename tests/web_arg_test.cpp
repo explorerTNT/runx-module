@@ -223,6 +223,7 @@ static PageDecision ResolveTemplate(void *context, const char *host, size_t host
         {"accounts.nintendo.com", "http://runx.google.com/search", PageTail::Query},
         {"shop.example.test", "http://runx.example.test", PageTail::PathQuery},
         {"fixed.example.test", "http://runx.example.test/landing", PageTail::None},
+        {"short.example.test", "http://runx.google.com/search", PageTail::Query},
     };
     for (const Item &item : items) {
         if (std::strlen(item.host) == host_size && std::memcmp(host, item.host, host_size) == 0) {
@@ -263,6 +264,12 @@ static void TestPageTemplate() {
     report = ReplacePageAddress(other.data(), other.size(), Parse(other.data(), other.size()), ResolveTemplate, nullptr);
     check(report.status == ReplaceStatus::Kept && other == other_original, "правила нет: адрес прежний");
     check(ReplacePageAddress(nullptr, 8, Parse(nullptr, 8), ResolveTemplate, nullptr).status == ReplaceStatus::NotStorage, "нулевой блок");
+
+    /* Шаблон длиннее начала прежнего адреса: строка запроса сдвигается вправо, а не затирается шаблоном. */
+    std::vector<uint8_t> short_url = MakeStorage("https://short.example.test/?x=1&y=2", 96);
+    report = ReplacePageAddress(short_url.data(), short_url.size(), Parse(short_url.data(), short_url.size()), ResolveTemplate, nullptr);
+    check(report.status == ReplaceStatus::Replaced && std::strcmp(UrlOf(short_url), "http://runx.google.com/search?x=1&y=2") == 0
+          && report.new_length == std::strlen("http://runx.google.com/search?x=1&y=2"), "шаблон длиннее прежнего адреса");
 
     /* Начало адреса до знака вопроса для журнала. */
     char head[AddressTextMax];
