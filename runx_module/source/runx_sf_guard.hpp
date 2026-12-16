@@ -128,6 +128,16 @@ namespace ams::runx::sf::impl {
        если буферов нет. */
     void DescribeRequestBuffers(char *text, size_t text_size, const ::HipcParsedRequest &request);
 
+    /* Контекст разбора команды, которая разбирается сейчас. Нужен обработчику, который передаёт исходный
+       запрос настоящей службе: в контексте лежат сеанс и служебные поля запроса. Защищённые команды
+       обслуживает один поток менеджера апплета, и команды на нём разбираются по одной, поэтому одной
+       ячейки достаточно. Заполняется на время вызова обработчика. */
+    inline constinit const ams::sf::cmif::ServiceDispatchContext *g_dispatch_context = nullptr;
+
+    ALWAYS_INLINE const ams::sf::cmif::ServiceDispatchContext *GetDispatchContext() {
+        return g_dispatch_context;
+    }
+
     /* Пишет служебные поля запроса, который не подошёл ни под один вид, и результат последней проверки.
        Данные запроса не пишутся. */
     void LogRequestShape(const char *interface_name, u32 command_id, const ams::sf::cmif::ServiceDispatchContext &ctx, Result check_result);
@@ -140,7 +150,10 @@ namespace ams::runx::sf::impl {
         using Runner = VariantRunner<std::tuple_element_t<Index, Variants>>;
 
         if (R_SUCCEEDED(Runner::Fits(ctx, in_raw_data))) {
-            R_RETURN(Runner::Run(out_header_ptr, ctx, in_raw_data));
+            g_dispatch_context = std::addressof(ctx);
+            const Result result = Runner::Run(out_header_ptr, ctx, in_raw_data);
+            g_dispatch_context = nullptr;
+            R_RETURN(result);
         }
 
         if constexpr (Index + 1 < std::tuple_size_v<Variants>) {

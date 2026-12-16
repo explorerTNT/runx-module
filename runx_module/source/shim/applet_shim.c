@@ -16,51 +16,6 @@
 #include "applet_shim.h"
 #include <stratosphere/sf/sf_mitm_dispatch.h>
 
-Result runxAppletOpenLibraryAppletProxy_sfMitm(Service *s, u64 client_pid, Handle process_handle,
-                                               const void *attribute, size_t attribute_size, Service *out) {
-    const struct {
-        u64 reserved;
-    } in = {0};
-
-    return serviceMitmDispatchIn(s, 201, in, .in_send_pid = true,
-                                 .override_pid = client_pid,
-                                 .in_num_handles = 1, .in_handles = {process_handle},
-                                 .buffer_attrs = {SfBufferAttr_In | SfBufferAttr_HipcMapAlias},
-                                 .buffers = {{attribute, attribute_size}},
-                                 .out_num_objects = 1, .out_objects = out);
-}
-
-Result runxAppletOpenLibraryAppletProxyWithoutAttribute_sfMitm(Service *s, u64 client_pid, Handle process_handle, Service *out) {
-    const struct {
-        u64 reserved;
-    } in = {0};
-
-    return serviceMitmDispatchIn(s, 201, in, .in_send_pid = true,
-                                 .override_pid = client_pid,
-                                 .in_num_handles = 1, .in_handles = {process_handle},
-                                 .out_num_objects = 1, .out_objects = out);
-}
-
-Result runxAppletOpenLibraryAppletSelfAccessor_sfMitm(Service *s, Service *out) {
-    return serviceMitmDispatch(s, 20, .out_num_objects = 1, .out_objects = out);
-}
-
-Result runxAppletPopInData_sfMitm(Service *s, Service *out) {
-    return serviceMitmDispatch(s, 0, .out_num_objects = 1, .out_objects = out);
-}
-
-Result runxAppletPopInteractiveInData_sfMitm(Service *s, Service *out) {
-    return serviceMitmDispatch(s, 2, .out_num_objects = 1, .out_objects = out);
-}
-
-Result runxAppletPopExtraStorage_sfMitm(Service *s, Service *out) {
-    return serviceMitmDispatch(s, 17, .out_num_objects = 1, .out_objects = out);
-}
-
-Result runxStorageOpen_sfMitm(Service *s, Service *out) {
-    return serviceMitmDispatch(s, 0, .out_num_objects = 1, .out_objects = out);
-}
-
 Result runxStorageGetSize_sfMitm(Service *s, s64 *size) {
     return serviceMitmDispatchOut(s, 0, *size);
 }

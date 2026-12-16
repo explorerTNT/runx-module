@@ -83,6 +83,40 @@ namespace ams::runx::applet::sf::impl {
        Так адрес не разрезается на части, каким бы размером порций его ни читал апплет. */
     constexpr inline size_t SnapshotSizeMax = 0x2000;
 
+    /* Передаёт запрос, лежащий в буфере потока, настоящей службе тем же способом, каким библиотека передаёт
+       команды без обработчика: запрос клиента уходит байт в байт. Вызывать до любых исходящих запросов
+       с этого потока: они затирают буфер. Ответ службы остаётся в буфере потока. При отказе службы её ответ
+       возвращается клиенту как есть; если log_failure, отказ пишется в журнал. session это объект настоящей
+       службы, которому адресован запрос (его сеанс и номер уже в запросе, параметр нужен для сеанса). */
+    Result ForwardCurrentRequest(u64 program_id, const char *object_name, const char *command, ::Service *session, bool log_failure);
+
+    /* Разбирает ответ настоящей службы, лежащий в буфере потока, на команду с одним выходным объектом.
+       Отказ службы возвращается как есть. При успехе объект настоящей службы записывается в out_object:
+       для сеанса-домена это объект с тем же сеансом и номером из ответа, для сеанса без домена новый сеанс. */
+    Result ReadForwardedObjectResponse(::Service *out_object, ::Service *parent);
+
+    template<typename Interface, typename Impl, typename... Args>
+    bool EmplaceWrappedObject(ams::sf::Out<ams::sf::SharedPointer<Interface>> out, ::Service *forward_object, Args &&... args);
+
+    /* Передача исходного запроса настоящей службе и обёртка возвращённого объекта. Так команда обёртки
+       ведёт себя ровно как передача запроса без обработки: служба получает запрос клиента без изменений,
+       а клиент её ответ. Отличие одно: объект из ответа подменяется обёрткой под тем же номером. */
+    template<typename Interface, typename Impl, typename... Args>
+    Result ForwardAndWrapObject(ams::sf::Out<ams::sf::SharedPointer<Interface>> out, u64 program_id, const char *object_name, const char *command,
+                                const std::shared_ptr<::Service> &session, ::Service *forward_object, Args &&... args) {
+        R_TRY(ForwardCurrentRequest(program_id, object_name, command, forward_object, true));
+
+        ::Service returned;
+        R_TRY(ReadForwardedObjectResponse(std::addressof(returned), forward_object));
+
+        /* Запрос уже передан службе, повторить его без обработки нельзя: возвращается отказ. */
+        if (!EmplaceWrappedObject<Interface, Impl>(out, std::addressof(returned), session, std::forward<Args>(args)...)) {
+            R_RETURN(ams::sf::cmif::ResultOutOfDomainEntries());
+        }
+
+        R_SUCCEED();
+    }
+
     /* Ставит объект настоящей службы в ответ под тем же идентификатором, под которым он существует
        у настоящей службы. Так запросы к объекту попадают в обёртку, а при передаче без обработки
        доходят к тому же объекту настоящей службы. Объект настоящей службы передаётся обёртке последним
@@ -168,7 +202,7 @@ namespace ams::runx::applet::sf::impl {
             Result PopExtraStorage(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out);
 
         private:
-            Result PopStorage(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out, StorageOrigin origin, const char *command, ::Result (*pop)(::Service *, ::Service *));
+            Result PopStorage(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out, StorageOrigin origin, const char *command);
     };
 
     static_assert(ams::runx::applet::sf::IsILibraryAppletSelfAccessor<LibraryAppletSelfAccessorImpl>);
@@ -202,7 +236,8 @@ namespace ams::runx::applet::sf::impl {
 
             static bool IsWebApplet(ncm::ProgramId program_id);
 
-            /* Буфер атрибута апплета может отсутствовать: тогда он пустой, и настоящей службе уходит запрос без него. */
+            /* Атрибут апплета и дескриптор процесса уходят настоящей службе в исходном запросе клиента:
+               запрос передаётся без изменений, а разбирался только для проверки. */
             Result OpenLibraryAppletProxy(const ams::sf::ClientProcessId &client_pid, ams::sf::CopyHandle &&process_handle, const ams::sf::InBuffer &attribute, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletProxy>> out);
     };
 
@@ -224,8 +259,8 @@ namespace ams::runx::sf::impl {
     template<> struct GuardedInterfaceName<ams::runx::applet::sf::IStorageAccessor>               { static constexpr const char *Name = "доступ к блоку"; };
 
     /* Команда 201 подаётся в двух видах: с буфером атрибута апплета (старое описание, библиотека libnx)
-       и без него (текущие версии системы). Когда клиент не прислал атрибут, настоящей службе уходит
-       запрос без него, поэтому обработчик получает пустой буфер.
+       и без него (текущие версии системы). Когда клиент не прислал атрибут, обработчик получает пустой
+       буфер, а настоящей службе уходит исходный запрос клиента.
        Слово данных запроса одно, и в библиотеке оно соответствует полю ClientProcessId: служба подставляет
        в него идентификатор процесса из служебного заголовка. Отдельного зарезервированного слова команда
        не несёт: лишний аргумент u64 в объявлении требовал 16 байтов данных, запрос содержал 8, и не подходил
