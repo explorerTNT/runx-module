@@ -110,14 +110,15 @@ namespace ams::runx::sf::impl {
         shape.AppendStatics(data.send_statics, meta.num_send_statics);
     }
 
-    void LogRequestShape(const char *interface_name, u32 command_id, const ams::sf::cmif::ServiceDispatchContext &ctx) {
+    void LogRequestShape(const char *interface_name, u32 command_id, const ams::sf::cmif::ServiceDispatchContext &ctx, Result check_result) {
         const auto pid = static_cast<unsigned long>(ctx.request.meta.send_pid != 0 ? ctx.request.pid : 0);
 
         char shape[0x180];
         DescribeRequestShape(shape, sizeof(shape), ctx.request);
 
-        ams::runx::LogLine("Процесс %016lx, %s, команда %u: запрос не подходит под объявление команды и передан настоящей службе без обработки. %s",
-                           pid, interface_name, static_cast<unsigned>(command_id), shape);
+        ams::runx::LogLine("Процесс %016lx, %s, команда %u: запрос не подходит под объявление команды и передан настоящей службе без обработки. Последняя проверка вернула %u-%u. %s",
+                           pid, interface_name, static_cast<unsigned>(command_id),
+                           static_cast<unsigned>(check_result.GetModule()), static_cast<unsigned>(check_result.GetDescription()), shape);
 
         char buffers[0x180];
         DescribeRequestBuffers(buffers, sizeof(buffers), ctx.request);

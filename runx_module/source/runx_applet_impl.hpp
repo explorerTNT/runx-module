@@ -85,9 +85,10 @@ namespace ams::runx::applet::sf::impl {
 
     /* Ставит объект настоящей службы в ответ под тем же идентификатором, под которым он существует
        у настоящей службы. Так запросы к объекту попадают в обёртку, а при передаче без обработки
-       доходят к тому же объекту настоящей службы. Возвращает false, только если идентификатор
-       не помещается в запас записей домена: тогда объект настоящей службы закрывается, и команда
-       обязана вернуть результат передачи запроса настоящей службе. */
+       доходят к тому же объекту настоящей службы. Объект настоящей службы передаётся обёртке последним
+       аргументом конструктора, остальные аргументы уходят перед ним. Возвращает false, только если
+       идентификатор не помещается в запас записей домена: тогда объект настоящей службы закрывается,
+       и команда обязана вернуть результат передачи запроса настоящей службе. */
     template<typename Interface, typename Impl, typename... Args>
     bool EmplaceWrappedObject(ams::sf::Out<ams::sf::SharedPointer<Interface>> out, ::Service *forward_object, Args &&... args) {
         ::Service wrapped = *forward_object;
@@ -103,27 +104,31 @@ namespace ams::runx::applet::sf::impl {
         if (object_id != 0) {
             /* Сеанс переведён в домен: идентификатор объекта общий с настоящей службой. */
             out.SetValue(
-                ams::sf::CreateSharedObjectEmplaced<Interface, Impl>(std::make_unique<::Service>(wrapped), std::forward<Args>(args)...),
+                ams::sf::CreateSharedObjectEmplaced<Interface, Impl>(std::forward<Args>(args)..., wrapped),
                 ams::sf::cmif::DomainObjectId{object_id});
         } else {
             /* Сеанс без домена: библиотека выдаёт объект отдельным сеансом. */
             out.SetValue(
-                ams::sf::CreateSharedObjectEmplaced<Interface, Impl>(std::make_unique<::Service>(wrapped), std::forward<Args>(args)...));
+                ams::sf::CreateSharedObjectEmplaced<Interface, Impl>(std::forward<Args>(args)..., wrapped));
         }
         return true;
     }
 
+    /* Обёртка объекта настоящей службы. Сеанс перенаправления держится общим владельцем до разрушения
+       последней обёртки: запрос закрытия объекта уходит по открытому сеансу, а не по дескриптору, который
+       система уже могла выдать другому. Сам объект настоящей службы лежит в отдельном описателе. */
     class StorageAccessorImpl {
         protected:
-            std::unique_ptr<::Service> m_forward_service;
+            std::shared_ptr<::Service> m_session;
             sm::MitmProcessInfo m_client_info;
             StorageOrigin m_origin;
             std::unique_ptr<u8[]> m_snapshot;
             size_t m_snapshot_size;
+            ::Service m_object;
         public:
-            StorageAccessorImpl(std::unique_ptr<::Service> &&s, const sm::MitmProcessInfo &c, StorageOrigin origin)
-                : m_forward_service(std::move(s)), m_client_info(c), m_origin(origin), m_snapshot(), m_snapshot_size(0) { /* ... */ }
-            ~StorageAccessorImpl() { serviceClose(m_forward_service.get()); }
+            StorageAccessorImpl(const std::shared_ptr<::Service> &session, const sm::MitmProcessInfo &c, StorageOrigin origin, ::Service object)
+                : m_session(session), m_client_info(c), m_origin(origin), m_snapshot(), m_snapshot_size(0), m_object(object) { /* ... */ }
+            ~StorageAccessorImpl() { serviceClose(std::addressof(m_object)); }
 
             Result GetSize(ams::sf::Out<s64> out);
             Result Write(s64 offset, const ams::sf::InAutoSelectBuffer &buffer);
@@ -134,13 +139,14 @@ namespace ams::runx::applet::sf::impl {
 
     class StorageImpl {
         protected:
-            std::unique_ptr<::Service> m_forward_service;
+            std::shared_ptr<::Service> m_session;
             sm::MitmProcessInfo m_client_info;
             StorageOrigin m_origin;
+            ::Service m_object;
         public:
-            StorageImpl(std::unique_ptr<::Service> &&s, const sm::MitmProcessInfo &c, StorageOrigin origin)
-                : m_forward_service(std::move(s)), m_client_info(c), m_origin(origin) { /* ... */ }
-            ~StorageImpl() { serviceClose(m_forward_service.get()); }
+            StorageImpl(const std::shared_ptr<::Service> &session, const sm::MitmProcessInfo &c, StorageOrigin origin, ::Service object)
+                : m_session(session), m_client_info(c), m_origin(origin), m_object(object) { /* ... */ }
+            ~StorageImpl() { serviceClose(std::addressof(m_object)); }
 
             Result Open(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorageAccessor>> out);
     };
@@ -149,12 +155,13 @@ namespace ams::runx::applet::sf::impl {
 
     class LibraryAppletSelfAccessorImpl {
         protected:
-            std::unique_ptr<::Service> m_forward_service;
+            std::shared_ptr<::Service> m_session;
             sm::MitmProcessInfo m_client_info;
+            ::Service m_object;
         public:
-            LibraryAppletSelfAccessorImpl(std::unique_ptr<::Service> &&s, const sm::MitmProcessInfo &c)
-                : m_forward_service(std::move(s)), m_client_info(c) { /* ... */ }
-            ~LibraryAppletSelfAccessorImpl() { serviceClose(m_forward_service.get()); }
+            LibraryAppletSelfAccessorImpl(const std::shared_ptr<::Service> &session, const sm::MitmProcessInfo &c, ::Service object)
+                : m_session(session), m_client_info(c), m_object(object) { /* ... */ }
+            ~LibraryAppletSelfAccessorImpl() { serviceClose(std::addressof(m_object)); }
 
             Result PopInData(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out);
             Result PopInteractiveInData(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out);
@@ -168,12 +175,13 @@ namespace ams::runx::applet::sf::impl {
 
     class LibraryAppletProxyImpl {
         protected:
-            std::unique_ptr<::Service> m_forward_service;
+            std::shared_ptr<::Service> m_session;
             sm::MitmProcessInfo m_client_info;
+            ::Service m_object;
         public:
-            LibraryAppletProxyImpl(std::unique_ptr<::Service> &&s, const sm::MitmProcessInfo &c)
-                : m_forward_service(std::move(s)), m_client_info(c) { /* ... */ }
-            ~LibraryAppletProxyImpl() { serviceClose(m_forward_service.get()); }
+            LibraryAppletProxyImpl(const std::shared_ptr<::Service> &session, const sm::MitmProcessInfo &c, ::Service object)
+                : m_session(session), m_client_info(c), m_object(object) { /* ... */ }
+            ~LibraryAppletProxyImpl() { serviceClose(std::addressof(m_object)); }
 
             Result OpenLibraryAppletSelfAccessor(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletSelfAccessor>> out);
     };

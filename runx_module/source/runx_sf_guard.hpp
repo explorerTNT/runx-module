@@ -73,9 +73,16 @@ namespace ams::runx::sf::impl {
         constexpr auto runtime_metadata = CommandMeta::RuntimeMetadata;
 
         /* На сеансе-домене библиотека требует то же число объектов входа, что объявлено в команде.
-           Число стоит в заголовке сообщения домена, он лежит перед заголовком команды. */
+           Число стоит в заголовке сообщения домена. Перед обработчиком данные идут так: заголовок домена,
+           заголовок команды, данные команды. Обработчик получает указатель на данные, поэтому заголовок
+           домена лежит на два заголовка раньше. Заголовок сверяется с тем, что получил обработчик: иначе
+           это не сообщение домена, и читать в нём ничего нельзя. */
         if (ctx.processor != nullptr) {
-            const auto *domain_header = reinterpret_cast<const ::CmifDomainInHeader *>(in_raw_data.GetAddress() - sizeof(::CmifDomainInHeader));
+            constexpr size_t HeadersSize = sizeof(::CmifDomainInHeader) + sizeof(::CmifInHeader);
+            const auto *domain_header = reinterpret_cast<const ::CmifDomainInHeader *>(in_raw_data.GetAddress() - HeadersSize);
+            const bool is_domain_message = domain_header->type == ::CmifDomainRequestType_SendMessage
+                                        && static_cast<size_t>(domain_header->data_size) == in_raw_data.GetSize() + sizeof(::CmifInHeader);
+            R_UNLESS(is_domain_message, ams::sf::cmif::ResultInvalidInHeader());
             R_UNLESS(domain_header->num_in_objects == runtime_metadata.GetInObjectCount(), ams::sf::cmif::ResultInvalidNumInObjects());
         } else {
             R_UNLESS(runtime_metadata.GetInObjectCount() == 0, ams::sf::cmif::ResultInvalidNumInObjects());
@@ -121,10 +128,13 @@ namespace ams::runx::sf::impl {
        если буферов нет. */
     void DescribeRequestBuffers(char *text, size_t text_size, const ::HipcParsedRequest &request);
 
-    /* Пишет служебные поля запроса, который не подошёл ни под один вид. Данные запроса не пишутся. */
-    void LogRequestShape(const char *interface_name, u32 command_id, const ams::sf::cmif::ServiceDispatchContext &ctx);
+    /* Пишет служебные поля запроса, который не подошёл ни под один вид, и результат последней проверки.
+       Данные запроса не пишутся. */
+    void LogRequestShape(const char *interface_name, u32 command_id, const ams::sf::cmif::ServiceDispatchContext &ctx, Result check_result);
 
-    /* Вызывает первый вид, которому соответствует запрос. Если такого нет, запрос передаётся настоящей службе. */
+    /* Вызывает первый вид, которому соответствует запрос. Если такого нет, запрос передаётся настоящей службе.
+       Проверка последнего вида повторяется для журнала: её результат показывает, какая проверка не прошла.
+       Проверка ничего не меняет, поэтому повтор безопасен. */
     template<typename Variants, typename NameTrait, u32 CommandId, size_t Index = 0>
     ALWAYS_INLINE Result InvokeFittingVariant(::CmifOutHeader **out_header_ptr, ams::sf::cmif::ServiceDispatchContext &ctx, const ams::sf::cmif::PointerAndSize &in_raw_data) {
         using Runner = VariantRunner<std::tuple_element_t<Index, Variants>>;
@@ -137,7 +147,7 @@ namespace ams::runx::sf::impl {
             R_RETURN((InvokeFittingVariant<Variants, NameTrait, CommandId, Index + 1>(out_header_ptr, ctx, in_raw_data)));
         }
 
-        LogRequestShape(NameTrait::Name, CommandId, ctx);
+        LogRequestShape(NameTrait::Name, CommandId, ctx, Runner::Fits(ctx, in_raw_data));
         R_RETURN(sm::mitm::ResultShouldForwardToSession());
     }
 
