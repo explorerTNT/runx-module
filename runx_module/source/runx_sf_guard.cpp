@@ -70,9 +70,10 @@ namespace ams::runx::sf::impl {
                 return;
             }
 
+            /* Список аргументов принимает VSNPrintf: SNPrintf вариадический и понял бы va_list как один аргумент. */
             std::va_list vl;
             va_start(vl, format);
-            m_used += static_cast<size_t>(util::SNPrintf(m_text + m_used, m_size - m_used, format, vl));
+            m_used += static_cast<size_t>(util::VSNPrintf(m_text + m_used, m_size - m_used, format, vl));
             va_end(vl);
             this->Clamp();
         }

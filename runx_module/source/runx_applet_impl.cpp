@@ -227,7 +227,7 @@ Result LibraryAppletProxyImpl::OpenLibraryAppletSelfAccessor(ams::sf::Out<ams::s
     R_SUCCEED();
 }
 
-Result AppletProxiesServiceImpl::OpenLibraryAppletProxy(u64 reserved, const ams::sf::ClientProcessId &client_pid, ams::sf::CopyHandle &&process_handle, const ams::sf::InBuffer &attribute, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletProxy>> out) {
+Result AppletProxiesServiceImpl::OpenLibraryAppletProxy(const ams::sf::ClientProcessId &client_pid, ams::sf::CopyHandle &&process_handle, const ams::sf::InBuffer &attribute, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletProxy>> out) {
     RUNX_TRACE("служба appletAE", "OpenLibraryAppletProxy");
 
     /* Атрибут апплета уходит настоящей службе, только если клиент его прислал. Если настоящая служба
@@ -241,15 +241,15 @@ Result AppletProxiesServiceImpl::OpenLibraryAppletProxy(u64 reserved, const ams:
     ::Service proxy;
     Result open_result;
     if (has_attribute) {
-        open_result = runxAppletOpenLibraryAppletProxy_sfMitm(m_forward_service.get(), reserved, client_process_id, process,
+        open_result = runxAppletOpenLibraryAppletProxy_sfMitm(m_forward_service.get(), client_process_id, process,
                                                               attribute.GetPointer(), attribute.GetSize(), std::addressof(proxy));
         if (R_FAILED(open_result)) {
             ams::runx::LogLine("Процесс %016lx: настоящая служба не открыла прокси апплета с атрибутом апплета, ошибка %u-%u. Повтор без атрибута",
                                pid, static_cast<unsigned>(open_result.GetModule()), static_cast<unsigned>(open_result.GetDescription()));
-            open_result = runxAppletOpenLibraryAppletProxyWithoutAttribute_sfMitm(m_forward_service.get(), reserved, client_process_id, process, std::addressof(proxy));
+            open_result = runxAppletOpenLibraryAppletProxyWithoutAttribute_sfMitm(m_forward_service.get(), client_process_id, process, std::addressof(proxy));
         }
     } else {
-        open_result = runxAppletOpenLibraryAppletProxyWithoutAttribute_sfMitm(m_forward_service.get(), reserved, client_process_id, process, std::addressof(proxy));
+        open_result = runxAppletOpenLibraryAppletProxyWithoutAttribute_sfMitm(m_forward_service.get(), client_process_id, process, std::addressof(proxy));
         if (R_FAILED(open_result)) {
             ams::runx::LogLine("Процесс %016lx: настоящая служба не открыла прокси апплета без атрибута апплета, ошибка %u-%u. Повтор с нулевым атрибутом",
                                pid, static_cast<unsigned>(open_result.GetModule()), static_cast<unsigned>(open_result.GetDescription()));
@@ -257,7 +257,7 @@ Result AppletProxiesServiceImpl::OpenLibraryAppletProxy(u64 reserved, const ams:
             /* Атрибут апплета по открытому описанию: структура 128 байт. Нулевой атрибут соответствует
                старой команде 200, которая подаёт нули. */
             u8 zero_attribute[AppletAttributeSize] = {};
-            open_result = runxAppletOpenLibraryAppletProxy_sfMitm(m_forward_service.get(), reserved, client_process_id, process,
+            open_result = runxAppletOpenLibraryAppletProxy_sfMitm(m_forward_service.get(), client_process_id, process,
                                                                   zero_attribute, sizeof(zero_attribute), std::addressof(proxy));
         }
     }

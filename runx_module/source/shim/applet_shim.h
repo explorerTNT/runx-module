@@ -24,12 +24,13 @@ extern "C" {
    Остальные команды библиотека передаёт сама. Номера команд по открытому описанию служб. */
 
 /* appletAE, команда 201: открывает прокси библиотечного апплета. От клиента передаются его описатель
-   процесса и атрибут апплета, идентификатор процесса подменяется на идентификатор клиента. */
-Result runxAppletOpenLibraryAppletProxy_sfMitm(Service *s, u64 reserved, u64 client_pid, Handle process_handle,
+   процесса и атрибут апплета, идентификатор процесса подменяется на идентификатор клиента. Слово данных
+   запроса уходит нулевым: настоящая служба подставляет в него идентификатор процесса из заголовка. */
+Result runxAppletOpenLibraryAppletProxy_sfMitm(Service *s, u64 client_pid, Handle process_handle,
                                                const void *attribute, size_t attribute_size, Service *out);
 
 /* Та же команда без атрибута апплета: так её подают программы текущих версий системы. */
-Result runxAppletOpenLibraryAppletProxyWithoutAttribute_sfMitm(Service *s, u64 reserved, u64 client_pid, Handle process_handle, Service *out);
+Result runxAppletOpenLibraryAppletProxyWithoutAttribute_sfMitm(Service *s, u64 client_pid, Handle process_handle, Service *out);
 
 /* Прокси библиотечного апплета, команда 20: открывает собственный доступ апплета. */
 Result runxAppletOpenLibraryAppletSelfAccessor_sfMitm(Service *s, Service *out);

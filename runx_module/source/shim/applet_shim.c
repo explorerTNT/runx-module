@@ -16,11 +16,11 @@
 #include "applet_shim.h"
 #include <stratosphere/sf/sf_mitm_dispatch.h>
 
-Result runxAppletOpenLibraryAppletProxy_sfMitm(Service *s, u64 reserved, u64 client_pid, Handle process_handle,
+Result runxAppletOpenLibraryAppletProxy_sfMitm(Service *s, u64 client_pid, Handle process_handle,
                                                const void *attribute, size_t attribute_size, Service *out) {
     const struct {
         u64 reserved;
-    } in = {reserved};
+    } in = {0};
 
     return serviceMitmDispatchIn(s, 201, in, .in_send_pid = true,
                                  .override_pid = client_pid,
@@ -30,10 +30,10 @@ Result runxAppletOpenLibraryAppletProxy_sfMitm(Service *s, u64 reserved, u64 cli
                                  .out_num_objects = 1, .out_objects = out);
 }
 
-Result runxAppletOpenLibraryAppletProxyWithoutAttribute_sfMitm(Service *s, u64 reserved, u64 client_pid, Handle process_handle, Service *out) {
+Result runxAppletOpenLibraryAppletProxyWithoutAttribute_sfMitm(Service *s, u64 client_pid, Handle process_handle, Service *out) {
     const struct {
         u64 reserved;
-    } in = {reserved};
+    } in = {0};
 
     return serviceMitmDispatchIn(s, 201, in, .in_send_pid = true,
                                  .override_pid = client_pid,

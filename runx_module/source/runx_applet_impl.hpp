@@ -57,7 +57,7 @@ AMS_SF_DEFINE_MITM_INTERFACE(ams::runx::applet::sf, ILibraryAppletSelfAccessor, 
 AMS_SF_DEFINE_MITM_INTERFACE(ams::runx::applet::sf, ILibraryAppletProxy, AMS_INTERFACE_ILIBRARYAPPLETPROXY_INFO, 0x5258A002)
 
 #define AMS_INTERFACE_IAPPLETPROXIESSERVICE_INFO(C, H) \
-    AMS_SF_METHOD_INFO(C, H, 201, Result, OpenLibraryAppletProxy, (u64 reserved, const ams::sf::ClientProcessId &client_pid, ams::sf::CopyHandle &&process_handle, const ams::sf::InBuffer &attribute, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletProxy>> out), (reserved, client_pid, std::move(process_handle), attribute, out))
+    AMS_SF_METHOD_INFO(C, H, 201, Result, OpenLibraryAppletProxy, (const ams::sf::ClientProcessId &client_pid, ams::sf::CopyHandle &&process_handle, const ams::sf::InBuffer &attribute, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletProxy>> out), (client_pid, std::move(process_handle), attribute, out))
 
 AMS_SF_DEFINE_MITM_INTERFACE(ams::runx::applet::sf, IAppletProxiesService, AMS_INTERFACE_IAPPLETPROXIESSERVICE_INFO, 0x5258A001)
 
@@ -195,7 +195,7 @@ namespace ams::runx::applet::sf::impl {
             static bool IsWebApplet(ncm::ProgramId program_id);
 
             /* Буфер атрибута апплета может отсутствовать: тогда он пустой, и настоящей службе уходит запрос без него. */
-            Result OpenLibraryAppletProxy(u64 reserved, const ams::sf::ClientProcessId &client_pid, ams::sf::CopyHandle &&process_handle, const ams::sf::InBuffer &attribute, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletProxy>> out);
+            Result OpenLibraryAppletProxy(const ams::sf::ClientProcessId &client_pid, ams::sf::CopyHandle &&process_handle, const ams::sf::InBuffer &attribute, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletProxy>> out);
     };
 
     static_assert(ams::runx::applet::sf::IsIAppletProxiesService<AppletProxiesServiceImpl>);
@@ -217,21 +217,25 @@ namespace ams::runx::sf::impl {
 
     /* Команда 201 подаётся в двух видах: с буфером атрибута апплета (старое описание, библиотека libnx)
        и без него (текущие версии системы). Когда клиент не прислал атрибут, настоящей службе уходит
-       запрос без него, поэтому обработчик получает пустой буфер. */
+       запрос без него, поэтому обработчик получает пустой буфер.
+       Слово данных запроса одно, и в библиотеке оно соответствует полю ClientProcessId: служба подставляет
+       в него идентификатор процесса из служебного заголовка. Отдельного зарезервированного слова команда
+       не несёт: лишний аргумент u64 в объявлении требовал 16 байтов данных, запрос содержал 8, и не подходил
+       под объявление (сборки 0.2.2-0.2.4). */
     template<>
     struct GuardedCommand<ams::runx::applet::sf::IAppletProxiesService, 201> {
         using OutProxy = ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletProxy>>;
 
-        static Result InvokeWithoutAttribute(ams::sf::IServiceObject *object, u64 &&reserved, const ams::sf::ClientProcessId &client_pid, ams::sf::CopyHandle &&process_handle, OutProxy &&out) {
+        static Result InvokeWithoutAttribute(ams::sf::IServiceObject *object, const ams::sf::ClientProcessId &client_pid, ams::sf::CopyHandle &&process_handle, OutProxy &&out) {
             using Interface = ams::runx::applet::sf::IAppletProxiesService;
-            R_RETURN(static_cast<Interface *>(object)->OpenLibraryAppletProxy(std::move(reserved), client_pid, std::move(process_handle), ams::sf::InBuffer(), std::move(out)));
+            R_RETURN(static_cast<Interface *>(object)->OpenLibraryAppletProxy(client_pid, std::move(process_handle), ams::sf::InBuffer(), std::move(out)));
         }
 
         template<auto Method, typename Concrete, typename... Arguments>
         static constexpr auto GetVariants() {
             return std::tuple{
                 DeclaredVariant<Method, Concrete, Arguments...>::Make(),
-                CommandVariant<&GuardedCommand::InvokeWithoutAttribute, std::tuple<u64, const ams::sf::ClientProcessId &, ams::sf::CopyHandle &&, OutProxy>>{},
+                CommandVariant<&GuardedCommand::InvokeWithoutAttribute, std::tuple<const ams::sf::ClientProcessId &, ams::sf::CopyHandle &&, OutProxy>>{},
             };
         }
     };
