@@ -17,6 +17,7 @@
 #include "shim/applet_shim.h"
 #include "runx_process_filter.hpp"
 #include "runx_host_rules.hpp"
+#include "runx_link_code_file.hpp"
 #include "runx_results.hpp"
 #include <stratosphere.hpp>
 
@@ -145,21 +146,29 @@ namespace {
        новом запуске апплета. */
     bool g_reply_needs_conversion = false;
 
+    /* Привязка по коду: вид апплета остаётся «вход в аккаунт», страница не открывается, и когда апплет
+       передаёт блок ответа, модуль подменяет его структурой с причиной выхода «последний адрес» и адресом
+       возврата с кодом привязки. Адрес возврата и параметр state берутся из данных запуска при их чтении.
+       Сбрасывается на каждом новом запуске апплета. */
+    bool g_link_reply_allowed = false;
+    char g_link_callback[runx::web_arg::CallbackTextMax];
+    char g_link_state[runx::web_arg::QueryValueTextMax];
+
     bool IsHttpsTemplate(const char *template_text) {
         return template_text != nullptr && std::strncmp(template_text, "https://", 8) == 0;
     }
 
-    /* Системный режим включён (сборка 0.2.16): данные запуска переводятся на вид «общая страница» с флагом
-       новостей, когда адрес страницы открыт по HTTPS на чужом имени, а ответ апплета списком записей
-       заменяется при передаче блока структурой вида «вход в аккаунт». */
-    constexpr bool kSystemWebModeEnabled = true;
+    /* Системный режим выключен и закрыт: вид «общая страница» роняет апплет в этом контексте и с флагом
+       новостей, и без него (проверки 0.2.10 и 0.2.16, одно место падения). Механизм замены ответа при
+       передаче блока остаётся: он служит привязке по коду. */
+    constexpr bool kSystemWebModeEnabled = false;
 
     /* Адрес страницы переведён на HTTPS-шаблон с чужим именем: собственный список апплета такое имя
        не пускает, поэтому данные запуска принимают вид официального системного запуска с флагом новостей
        (открытое описание, libnx webNewsCreate): вид апплета «общая страница», домен входного адреса
        разрешается автоматически. Ответ такого апплета список записей; он превращается в структуру, когда
        апплет закрывает доступ к своему блоку ответа. */
-    void SwitchToSystemWebMode(u64 program_id, uint8_t *data, size_t size, uint32_t kind_before) {
+    [[maybe_unused]] void SwitchToSystemWebMode(u64 program_id, uint8_t *data, size_t size, uint32_t kind_before) {
         const auto pid = static_cast<unsigned long>(program_id);
         struct Flag {
             uint16_t type;
@@ -214,6 +223,8 @@ namespace {
 
     constexpr size_t ReplyAccessorMax = 8;
     ReplyAccessorEntry g_reply_accessors[ReplyAccessorMax];
+
+    Result WriteReplyStorage(u64 program_id, ::Service *out_replacement);
 
     /* Готовит ответ вызывающему процессу вместо ответа апплета. Читает список записей из блока апплета,
        собирает структуру вида «вход в аккаунт» и записывает её в новый блок, созданный у создателя
@@ -274,13 +285,21 @@ namespace {
         runx::web_arg::BuildCommonReply(g_common_reply, sizeof(g_common_reply), parsed.exit_reason,
                                         parsed.has_url ? g_applet_reply + parsed.url_offset : nullptr, parsed.url_size);
 
+        R_RETURN(WriteReplyStorage(pid, out_replacement));
+    }
+
+    /* Записывает собранную структуру g_common_reply в новый блок, созданный у создателя апплетов. Новый объект
+       настоящей службы возвращается открытым: вызывающий код передаёт его собственным доступом и закрывает. */
+    Result WriteReplyStorage(u64 program_id, ::Service *out_replacement) {
+        const auto pid = static_cast<unsigned long>(program_id);
+
         if (g_reply_creator == nullptr) {
             ams::runx::LogLine("Процесс %016lx: создатель апплетов текущего запуска не известен, собственный блок не создан", pid);
             return runx::ResultAppletReplyNotRecognized();
         }
 
         ::Service replacement{};
-        result = runxCreatorCreateStorage_sfMitm(g_reply_creator, static_cast<s64>(sizeof(g_common_reply)), std::addressof(replacement));
+        Result result = runxCreatorCreateStorage_sfMitm(g_reply_creator, static_cast<s64>(sizeof(g_common_reply)), std::addressof(replacement));
         if (R_FAILED(result)) {
             ams::runx::LogLine("Процесс %016lx: настоящая служба не создала собственный блок ответа, ошибка %u-%u",
                                pid, static_cast<unsigned>(result.GetModule()), static_cast<unsigned>(result.GetDescription()));
@@ -306,6 +325,61 @@ namespace {
         R_SUCCEED();
     }
 
+    /* Запоминает для ответа привязки по коду адрес возврата (запись 0x3) и параметр state из адреса страницы. */
+    void CaptureLinkReplyParameters(u64 program_id, uint8_t *data, size_t size, const runx::web_arg::Block &block) {
+        const auto pid = static_cast<unsigned long>(program_id);
+
+        util::Strlcpy(g_link_callback, "nintendo://account.nx.sys", sizeof(g_link_callback));
+        for (size_t index = 0; index < block.entry_count; index++) {
+            const runx::web_arg::Entry &entry = block.entries[index];
+            if (entry.type != runx::web_arg::CallbackUrlEntryType || entry.size < 2 || entry.offset >= size) {
+                continue;
+            }
+            const size_t length = runx::web_arg::TextLength(data + entry.offset, entry.size);
+            /* Адрес возврата меняется только на адрес той же схемы nintendo и только строкой с нулём в записи. */
+            if (length > 0 && length + 1 <= entry.size && length < sizeof(g_link_callback) && runx::web_arg::HasScheme(data + entry.offset, length, "nintendo")) {
+                std::memcpy(g_link_callback, data + entry.offset, length + 1);
+            }
+        }
+
+        g_link_state[0] = '\0';
+        const runx::web_arg::Entry *url = runx::web_arg::FindUrlEntry(block);
+        if (url != nullptr && url->offset < size) {
+            runx::web_arg::CopyQueryParameter(data + url->offset, url->size, "state", g_link_state, sizeof(g_link_state));
+        }
+
+        g_link_reply_allowed = true;
+        ams::runx::LogLine("Процесс %016lx: привязка по коду включена для этого запуска: ответ апплета заменится успешным адресом возврата. Параметр state %s",
+                           pid, g_link_state[0] != '\0' ? "перенесён из адреса страницы" : "в адресе страницы отсутствует");
+    }
+
+    /* Собирает ответ привязки по коду: причина выхода «последний адрес» и адрес возврата с параметрами
+       session_token_code (код привязки) и state. Их содержимое в журнал не пишется. */
+    Result SubstituteLinkReply(u64 program_id, ::Service *out_replacement) {
+        const auto pid = static_cast<unsigned long>(program_id);
+
+        static char url[runx::web_arg::CommonReplyUrlSize];
+        size_t used = util::Strlcpy(url, g_link_callback, sizeof(url));
+        used += static_cast<size_t>(util::SNPrintf(url + used, sizeof(url) - used, "?session_token_code=%s", runx::link_code::g_link_code.text));
+        if (used >= sizeof(url)) {
+            ams::runx::LogLine("Процесс %016lx: адрес возврата с кодом привязки не помещается в структуру ответа", pid);
+            return runx::ResultAppletReplyNotRecognized();
+        }
+        if (g_link_state[0] != '\0') {
+            used += static_cast<size_t>(util::SNPrintf(url + used, sizeof(url) - used, "&state=%s", g_link_state));
+            if (used >= sizeof(url)) {
+                ams::runx::LogLine("Процесс %016lx: адрес возврата с параметром state не помещается в структуру ответа", pid);
+                return runx::ResultAppletReplyNotRecognized();
+            }
+        }
+
+        runx::web_arg::BuildCommonReply(g_common_reply, sizeof(g_common_reply), runx::web_arg::ExitReasonLastUrl,
+                                        reinterpret_cast<const uint8_t *>(url), used + 1);
+        ams::runx::LogLine("Процесс %016lx: ответ привязки по коду собран: причина выхода «последний адрес», адрес возврата %u знаков со схемой nintendo, параметры session_token_code и state",
+                           pid, static_cast<unsigned>(used));
+        R_RETURN(WriteReplyStorage(pid, out_replacement));
+    }
+
     /* Меняет адрес страницы по правилам из hosts.txt и пишет итог: адреса без параметров запроса. */
     void RewritePageAddress(u64 program_id, uint8_t *data, size_t size, const runx::web_arg::Block &block) {
         const auto pid = static_cast<unsigned long>(program_id);
@@ -327,15 +401,16 @@ namespace {
         switch (report.status) {
             case runx::web_arg::ReplaceStatus::Replaced:
                 if (decision.replace && decision.rule == runx::web_arg::PageRule::Template && IsHttpsTemplate(decision.replacement)) {
-                    if constexpr (kSystemWebModeEnabled) {
-                        SwitchToSystemWebMode(program_id, data, size, block.kind);
-                    } else {
-                        ams::runx::LogLine("Процесс %016lx: наблюдательная сборка, вид апплета не меняется, ответ апплета не преобразуется", pid);
-                    }
+                    /* Системный режим закрыт: вид апплета не меняется, адрес на чужом имени апплет откажет до сети. */
                 }
                 ams::runx::LogLine("Процесс %016lx, адрес страницы заменён по правилу из hosts.txt (%s). Адрес без параметров запроса: %s. Адрес был %u знаков, стал %u, запись %u знаков, запас %u",
                                    pid, rule_name, address, old_length, static_cast<unsigned>(report.new_length), capacity,
                                    static_cast<unsigned>(capacity > report.new_length + 1 ? capacity - report.new_length - 1 : 0));
+
+                /* Привязка по коду действует для запуска вида «вход в аккаунт», только когда код задан. */
+                if (runx::link_code::g_link_code.present && block.kind == runx::web_arg::AppletKindLogin) {
+                    CaptureLinkReplyParameters(program_id, data, size, block);
+                }
                 break;
             case runx::web_arg::ReplaceStatus::TooLong:
                 ams::runx::LogLine("Процесс %016lx, адрес страницы не заменён: новый адрес не помещается в запись %u знаков (прежний адрес %u знаков). Адрес передан апплету прежним",
@@ -670,17 +745,20 @@ Result LibraryAppletSelfAccessorImpl::PushOutData() {
         R_RETURN(sm::mitm::ResultShouldForwardToSession());
     }
 
-    if (!g_reply_needs_conversion) {
+    const bool link_reply = g_link_reply_allowed && runx::link_code::g_link_code.present;
+    if (!g_reply_needs_conversion && !link_reply) {
         ams::runx::LogLine("Процесс %016lx: апплет передаёт блок ответа %u собственным доступом, ответ не заменяется. Запрос передан настоящей службе без обработки",
                            pid, static_cast<unsigned>(storage_id));
         R_RETURN(sm::mitm::ResultShouldForwardToSession());
     }
 
-    /* Системный режим: апплет записал ответ списком записей. Вызывающему нужна структура, и модуль
-       передаёт ему собственный блок вместо блока апплета. При любой ошибке апплет передаёт свой блок
-       без обработки. */
+    /* Модуль передаёт вызывающему собственный блок вместо блока апплета: в системном режиме (закрыт)
+       это структура из списка записей, при привязке по коду успешный адрес возврата с кодом привязки.
+       При любой ошибке апплет передаёт свой блок без обработки. */
     ::Service replacement{};
-    Result result = SubstituteReply(m_client_info.program_id.value, *storage, std::addressof(replacement));
+    Result result = link_reply
+                  ? SubstituteLinkReply(m_client_info.program_id.value, std::addressof(replacement))
+                  : SubstituteReply(m_client_info.program_id.value, *storage, std::addressof(replacement));
     if (R_SUCCEEDED(result)) {
         const u32 replacement_id = ::serviceGetObjectId(std::addressof(replacement));
         result = runxPushOutData_sfMitm(std::addressof(m_object), std::addressof(replacement));
@@ -903,6 +981,8 @@ Result AppletProxiesServiceImpl::OpenLibraryAppletProxy(const ams::sf::ClientPro
 
     /* Новый запуск апплета: ответ его предыдущего запуска больше не ждёт преобразования. */
     g_reply_needs_conversion = false;
+    g_link_reply_allowed     = false;
+    g_link_state[0]          = '\0';
 
     ams::runx::LogLine("Процесс %016lx: открыт прокси библиотечного апплета, номер объекта у настоящей службы %u, данные запуска разбираются для журнала",
                        pid, static_cast<unsigned>(::serviceGetObjectId(std::addressof(proxy))));

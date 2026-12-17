@@ -338,6 +338,34 @@ static void TestReplyAndSystemMode() {
           && SetOrAppendByteEntry(nullptr, 8, block, ShopJumpEntryType, 1).status == ByteEntryStatus::NotStorage, "без места и без блока запись не ставится");
 }
 
+/* Параметр строки запроса переносится в ответ привязки в том виде, в каком записан в адресе. */
+static void TestQueryParameter() {
+    const char *url = "https://example.test/connect/1.0.0/authorize?client_id=abc%201&redirect_uri=nintendo%3A%2F%2Faccount.nx.sys&response_type=session_token_code&scope=nx%20openid%20user&state=St%2FAte-1_~.&nonce=n1#frag";
+    char value[QueryValueTextMax];
+    size_t length = CopyQueryParameter(reinterpret_cast<const uint8_t *>(url), std::strlen(url), "state", value, sizeof(value));
+    check(length == 13 && std::strcmp(value, "St%2FAte-1_~.") == 0, "параметр state скопирован кодированным, без фрагмента");
+    length = CopyQueryParameter(reinterpret_cast<const uint8_t *>(url), std::strlen(url), "client_id", value, sizeof(value));
+    check(length == 7 && std::strcmp(value, "abc%201") == 0, "первый параметр строки запроса найден");
+    length = CopyQueryParameter(reinterpret_cast<const uint8_t *>(url), std::strlen(url), "nonce", value, sizeof(value));
+    check(length == 2 && std::strcmp(value, "n1") == 0, "последний параметр перед фрагментом найден");
+    check(CopyQueryParameter(reinterpret_cast<const uint8_t *>(url), std::strlen(url), "stat", value, sizeof(value)) == 0 && value[0] == '\0', "частичное совпадение имени не считается");
+    check(CopyQueryParameter(reinterpret_cast<const uint8_t *>(url), std::strlen(url), "session_token", value, sizeof(value)) == 0, "имя значения не совпадает с именем параметра");
+    check(CopyQueryParameter(reinterpret_cast<const uint8_t *>(url), std::strlen(url), "missing", value, sizeof(value)) == 0, "отсутствующий параметр даёт 0");
+    check(CopyQueryParameter(reinterpret_cast<const uint8_t *>(url), std::strlen(url), "state", value, 5) == 0 && value[0] == '\0', "значение не помещается: 0 и пустая строка");
+    check(CopyQueryParameter(reinterpret_cast<const uint8_t *>(url), std::strlen(url), "state", nullptr, 16) == 0, "без буфера 0");
+    const char *empty = "https://example.test/a?state=&b=1";
+    check(CopyQueryParameter(reinterpret_cast<const uint8_t *>(empty), std::strlen(empty), "state", value, sizeof(value)) == 0, "пустое значение даёт 0");
+    const char *none = "https://example.test/a/b?x=1";
+    check(CopyQueryParameter(reinterpret_cast<const uint8_t *>(none), std::strlen(none), "state", value, sizeof(value)) == 0, "адрес без параметра state");
+
+    const uint8_t callback[] = "nintendo://account.nx.sys";
+    check(HasScheme(callback, std::strlen("nintendo://account.nx.sys"), "nintendo") && !HasScheme(callback, 8, "nintendo") && HasScheme(callback, 11, "nintendo"), "схема nintendo распознана");
+    const uint8_t https[] = "https://example.test/";
+    check(!HasScheme(https, std::strlen("https://example.test/"), "nintendo") && !HasScheme(https, std::strlen("https://example.test/"), "http"), "чужая схема и имя без разделителя не распознаны");
+    const uint8_t cut[] = "nintendo:/x";
+    check(!HasScheme(cut, std::strlen("nintendo:/x"), "nintendo") && !HasScheme(nullptr, 9, "nintendo"), "обрезанный разделитель и пустой указатель не распознаны");
+}
+
 int main() {
     /* Синтетический блок: вид апплета 2 (вход в аккаунт), адрес с параметрами и запись с бинарными данными. */
     const char *url = "https://example.test/connect/1.0.0/authorize?client_id=secret&state=once";
@@ -381,6 +409,9 @@ int main() {
 
     /* Ответ апплета и системный режим. */
     TestReplyAndSystemMode();
+
+    /* Параметры адреса страницы для ответа привязки по коду. */
+    TestQueryParameter();
 
     std::printf(failures == 0 ? "все проверки пройдены\n" : "ошибок: %d\n", failures);
     return failures == 0 ? 0 : 1;

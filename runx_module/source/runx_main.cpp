@@ -20,6 +20,7 @@
 #include "runx_device_cert.hpp"
 #include "runx_host_rules.hpp"
 #include "runx_lease_file.hpp"
+#include "runx_link_code_file.hpp"
 #include "runx_limits_diag.hpp"
 #include "runx_log.hpp"
 #include "runx_mitm_guard.hpp"
@@ -1078,6 +1079,9 @@ void Main() {
     }
 
     runx::g_host_rules.Load();
+
+    /* Код привязки читается здесь же, до цикла обслуживания: на пути запроса обращений к карте нет. */
+    runx::link_code::Load();
 
     /* Обслуживание запускается только после регистрации перехвата, как в network_mitm: регистрация
        присоединяет сервер к объекту ожидания напрямую и рассчитана на то, что цикл ещё не работает. */

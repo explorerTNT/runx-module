@@ -593,6 +593,91 @@ inline size_t CopyAddressHead(const uint8_t *text, size_t capacity, char *out, s
     return length;
 }
 
+/* true, если текст начинается с имени схемы и за ним идёт «://». Строка name заканчивается нулём. */
+inline bool HasScheme(const uint8_t *text, size_t length, const char *name) {
+    if (text == nullptr || name == nullptr) {
+        return false;
+    }
+    size_t index = 0;
+    while (name[index] != '\0') {
+        if (index >= length || text[index] != static_cast<uint8_t>(name[index])) {
+            return false;
+        }
+        index++;
+    }
+    return index + 3 <= length && text[index] == ':' && text[index + 1] == '/' && text[index + 2] == '/';
+}
+
+/* Вид апплета «вход в аккаунт»: браузер привязки, адрес возврата с параметрами запроса. */
+constexpr uint32_t AppletKindLogin = 2;
+
+/* Запись адреса возврата (CallbackUrl, открытое описание): адрес схемы nintendo, к которому уходит страница
+   после входа. */
+constexpr uint16_t CallbackUrlEntryType = 0x3;
+constexpr size_t CallbackTextMax        = 0x400;
+
+/* Наибольшая длина значения параметра строки запроса, которое переносится в ответ привязки. */
+constexpr size_t QueryValueTextMax = 512;
+
+/* Копирует из адреса страницы значение параметра строки запроса в том виде, в каком оно записано в адресе.
+       Параметры идут после «?» и разделяются «&»; имя и значение разделяет «=»; фрагмент после «#» в строку
+       запроса не входит. Возвращает число скопированных знаков, в out добавляется нуль. 0, если параметра нет,
+       у него пустое значение или оно не помещается в out. */
+inline size_t CopyQueryParameter(const uint8_t *text, size_t size, const char *name, char *out, size_t out_size) {
+    if (text == nullptr || name == nullptr || out == nullptr || out_size == 0) {
+        return 0;
+    }
+    out[0] = '\0';
+
+    size_t name_length = 0;
+    while (name[name_length] != '\0') {
+        name_length++;
+    }
+    if (name_length == 0) {
+        return 0;
+    }
+
+    const size_t length = TextLength(text, size);
+    for (size_t position = 0; position < length; position++) {
+        const uint8_t delimiter = text[position];
+        if (delimiter != '?' && delimiter != '&') {
+            continue;
+        }
+
+        const size_t start = position + 1;
+        if (start + name_length >= length || text[start + name_length] != '=') {
+            continue;
+        }
+        bool same = true;
+        for (size_t index = 0; index < name_length; index++) {
+            same = same && text[start + index] == static_cast<uint8_t>(name[index]);
+        }
+        if (!same) {
+            continue;
+        }
+
+        const size_t value_start = start + name_length + 1;
+        size_t value_end = value_start;
+        while (value_end < length && text[value_end] != '&' && text[value_end] != '#') {
+            value_end++;
+        }
+        const size_t value_length = value_end - value_start;
+        if (value_length == 0 || value_length + 1 > out_size) {
+            return 0;
+        }
+        for (size_t index = 0; index < value_length; index++) {
+            out[index] = static_cast<char>(text[value_start + index]);
+        }
+        out[value_length] = '\0';
+        return value_length;
+    }
+    return 0;
+}
+
+/* Причина выхода «последний адрес»: страница ушла на адрес возврата, в адресе лежит результат входа
+   (открытое описание, WebExitReason_LastUrl). */
+constexpr uint32_t ExitReasonLastUrl = 3;
+
 /* Вид апплета «общая страница» и записи, которые ставит официальный системный запуск с флагом новостей
    (открытое описание, libnx webNewsCreate): в этом режиме домен входного адреса разрешается автоматически. */
 constexpr uint32_t AppletKindWeb = 5;
