@@ -21,6 +21,28 @@ Result runxAccessorClose_sfMitm(Service *s) {
     return serviceMitmDispatch(s, 1);
 }
 
+Result runxStorageOpen_sfMitm(Service *storage, Service *accessor) {
+    return serviceMitmDispatch(storage, 0,
+                               .out_num_objects = 1,
+                               .out_objects = accessor);
+}
+
+Result runxCreatorCreateStorage_sfMitm(Service *creator, s64 size, Service *storage) {
+    const struct {
+        s64 size;
+    } in = {size};
+
+    return serviceMitmDispatchIn(creator, 10, in,
+                                 .out_num_objects = 1,
+                                 .out_objects = storage);
+}
+
+Result runxPushOutData_sfMitm(Service *self_accessor, const Service *storage) {
+    return serviceMitmDispatch(self_accessor, 1,
+                               .in_num_objects = 1,
+                               .in_objects = {storage});
+}
+
 Result runxStorageGetSize_sfMitm(Service *s, s64 *size) {
     return serviceMitmDispatchOut(s, 0, *size);
 }

@@ -47,6 +47,16 @@ namespace ams::runx::sf::impl {
         }
     };
 
+    /* Вид запроса с собственной проверкой и собственным обработчиком, без разбора аргументов библиотекой.
+       Нужен команде с объектом входа: закреплённая версия библиотеки такие запросы отвергает до обработчика.
+       Обработчик получает контекст и данные команды и сам готовит ответ, если не передаёт запрос настоящей
+       службе. Проверка и обработчик имеют те же аргументы, что проверка вида и обычный вызов команды. */
+    template<auto FitsImpl, auto RunImpl>
+    struct RawCommandVariant {
+        static constexpr auto Fits = FitsImpl;
+        static constexpr auto Run  = RunImpl;
+    };
+
     /* Какие виды запроса принимает команда интерфейса Interface с номером CommandId.
        По умолчанию один вид: объявление команды. Для команды, которую клиенты подают по-разному,
        специализация перечисляет несколько видов; первым идёт объявление. */
@@ -160,6 +170,26 @@ namespace ams::runx::sf::impl {
         }
     };
 
+    template<auto FitsImpl, auto RunImpl>
+    struct VariantRunner<RawCommandVariant<FitsImpl, RunImpl>> {
+        static ALWAYS_INLINE Result Fits(const ams::sf::cmif::ServiceDispatchContext &ctx, const ams::sf::cmif::PointerAndSize &in_raw_data) {
+            R_RETURN(FitsImpl(ctx, in_raw_data));
+        }
+
+        /* Собственный обработчик отвечает готовым ответом или передачей запроса настоящей службе. Прочий отказ
+           библиотека превратила бы в закрытие сеанса без ответа, поэтому и он передаёт запрос службе. */
+        static ALWAYS_INLINE Result Run(::CmifOutHeader **out_header_ptr, ams::sf::cmif::ServiceDispatchContext &ctx, const ams::sf::cmif::PointerAndSize &in_raw_data) {
+            ams::runx::sf::impl::NoteHandlerEntered();
+            const Result result = RunImpl(out_header_ptr, ctx, in_raw_data);
+            if (R_FAILED(result) && !sm::mitm::ResultShouldForwardToSession::Includes(result)) {
+                ams::runx::LogLine("Собственный обработчик команды вернул отказ %u-%u, запрос передан настоящей службе без обработки",
+                                   static_cast<unsigned>(result.GetModule()), static_cast<unsigned>(result.GetDescription()));
+                R_RETURN(sm::mitm::ResultShouldForwardToSession());
+            }
+            R_RETURN(result);
+        }
+    };
+
     /* Текст вида «Передача PID 1, статиков 0, буферов на вход 1, на выход 0, на обмен 0, дескрипторов
        копии 1 и перемещения 0, слов данных 16»: служебные поля запроса, без его данных. */
     void DescribeRequestShape(char *text, size_t text_size, const ::HipcParsedRequest &request);
@@ -176,6 +206,12 @@ namespace ams::runx::sf::impl {
 
     ALWAYS_INLINE const ams::sf::cmif::ServiceDispatchContext *GetDispatchContext() {
         return g_dispatch_context;
+    }
+
+    /* Тот же контекст для обработчика, который готовит ответ сам: контекст заполняется на время вызова
+       обработчика изменяемым, поэтому изменение допустимо. */
+    ALWAYS_INLINE ams::sf::cmif::ServiceDispatchContext *GetMutableDispatchContext() {
+        return const_cast<ams::sf::cmif::ServiceDispatchContext *>(g_dispatch_context);
     }
 
     /* Пишет служебные поля запроса, который не подошёл ни под один вид, и результат последней проверки.

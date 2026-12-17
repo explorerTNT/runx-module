@@ -200,6 +200,7 @@ void LogUnansweredRequest();
 bool HasSentReply();
 void LogAppletExchange(const ams::sf::cmif::PointerAndSize &saved_message);
 void ForgetExchangeRepeat();
+void LogClosedObject();
 
 /* Менеджер серверов модуля. Для служб ssl он принимает две службы, для апплета одну; цикл обслуживания
    и приём сеанса общие. */
@@ -269,6 +270,7 @@ void RunxServerManager<ForApplet>::LoopProcessSafely() {
                     LogAppletExchange(this->GetSessionSavedMessageBuffer(session));
                 } else {
                     ForgetExchangeRepeat();
+                    LogClosedObject();
                 }
             }
         }
@@ -402,6 +404,7 @@ namespace {
     struct RequestView {
         bool valid;
         bool is_domain;
+        u32  domain_type;
         u32  object_id;
         u32  command_id;
         u32  data_bytes;
@@ -443,6 +446,7 @@ namespace {
         if (view.is_domain) {
             /* Заголовок домена: тип (байт), число объектов входа (байт), размер сообщения (2 байта), объект (4 байта). */
             const u32 head = Read32(raw);
+            view.domain_type    = head & 0xFF;
             view.in_object_count = (head >> 8) & 0xFF;
             const u32 data_size  = (head >> 16) & 0xFFFF;
             view.object_id = Read32(raw + 4);
@@ -550,6 +554,23 @@ void LogAppletExchange(const ams::sf::cmif::PointerAndSize &saved_message) {
     ForgetExchangeRepeat();
     runx::LogLine("%s", line);
     std::memcpy(g_last_exchange, line, std::min(used + 1, sizeof(g_last_exchange)));
+}
+
+/* Закрытие объекта домена клиентом: запрос остаётся в буфере потока, ответа на него библиотека не строит.
+   По этим строкам видно, когда апплет освобождает объекты (номера объектов служба переиспользует). */
+void LogClosedObject() {
+    if (!runx::IsCommandTraceEnabled()) {
+        return;
+    }
+    void *tls = ams::sf::hipc::GetMessageBufferOnTls();
+    if (static_cast<const ::HipcHeader *>(tls)->type != ::CmifCommandType_Request) {
+        return;
+    }
+    const RequestView view = ParseSavedRequest(ams::sf::cmif::PointerAndSize(tls, ams::sf::hipc::TlsMessageBufferSize));
+    if (!view.valid || !view.is_domain || view.domain_type != ::CmifDomainRequestType_Close) {
+        return;
+    }
+    runx::LogLine("Служба appletAE: закрыт объект %u", static_cast<unsigned>(view.object_id));
 }
 
 /* Закрывает серию одинаковых обменов: счётчик пишется в журнал, если серия была. */

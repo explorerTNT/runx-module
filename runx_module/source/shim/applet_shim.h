@@ -32,6 +32,13 @@ extern "C" {
 /* Закрытие доступа к блоку (команда 1): модулю нужно закрыть доступ, который он держит открытым. */
 Result runxAccessorClose_sfMitm(Service *s);
 
+/* Собственные запросы модуля к настоящим объектам апплета, когда модуль готовит ответ вместо апплета:
+   открытие доступа к блоку (команда 0 блока, ответ объект), создание блока у создателя апплетов (команда 10,
+   размер 64 бита, ответ объект) и передача блока ответа собственным доступом (команда 1 с объектом входа). */
+Result runxStorageOpen_sfMitm(Service *storage, Service *accessor);
+Result runxCreatorCreateStorage_sfMitm(Service *creator, s64 size, Service *storage);
+Result runxPushOutData_sfMitm(Service *self_accessor, const Service *storage);
+
 Result runxStorageGetSize_sfMitm(Service *s, s64 *size);
 Result runxStorageWrite_sfMitm(Service *s, s64 offset, const void *buffer, size_t size);
 Result runxStorageRead_sfMitm(Service *s, s64 offset, void *buffer, size_t size);

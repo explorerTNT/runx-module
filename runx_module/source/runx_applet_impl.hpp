@@ -110,7 +110,32 @@ namespace ams::runx::applet::sf::impl {
        с этого потока: они затирают буфер. Ответ службы остаётся в буфере потока. При отказе службы её ответ
        возвращается клиенту как есть; если log_failure, отказ пишется в журнал. session это объект настоящей
        службы, которому адресован запрос (его сеанс и номер уже в запросе, параметр нужен для сеанса). */
+    class StorageImpl;
+
+    /* Реестр блоков ответа: блоки, которые апплет создал у создателя апплетов при этом запуске, по номерам
+       объектов настоящей службы. Служба переиспользует номера, поэтому запись снимается при разрушении
+       обёртки. Ведёт один поток менеджера апплета. */
+    void RegisterReplyStorage(StorageImpl *storage, u32 object_id);
+    void UnregisterReplyStorage(StorageImpl *storage);
+    StorageImpl *FindReplyStorage(u32 object_id);
+
+    /* Живые доступы к блокам ответа: обёртки, которые апплет ещё не освободил. Если служба не открёт
+       второй доступ к блоку, модуль читает ответ через доступ апплета. */
+    void RegisterReplyAccessor(StorageImpl *storage, ::Service *accessor);
+    void UnregisterReplyAccessor(::Service *accessor);
+    ::Service *FindReplyAccessor(const StorageImpl *storage);
+
+    /* Создатель апплетов текущего запуска: у него модуль создаёт собственный блок для ответа вместо
+       блока апплета. Указатель на объект настоящей службы, пока жива обёртка создателя. */
+    void NoteReplyCreator(::Service *creator);
+    void ForgetReplyCreator(::Service *creator);
+
     Result ForwardCurrentRequest(u64 program_id, const char *object_name, const char *command, ::Service *session, bool log_failure);
+
+    /* Готовит для команды без аргументов ответ без данных, объектов и дескрипторов теми же средствами, которыми
+       библиотека готовит ответ обычной команды: заголовок ответа в буфер потока, на сеансе-домене перед ним
+       заголовок домена. Поле результата в заголовок записывает библиотека после обработчика. */
+    Result WriteEmptyReply(::CmifOutHeader **out_header_ptr, ams::sf::cmif::ServiceDispatchContext &ctx);
 
     /* Разбирает ответ настоящей службы, лежащий в буфере потока, на команду command с одним выходным объектом.
        Отказ службы возвращается как есть. При успехе объект настоящей службы записывается в out_object:
@@ -186,12 +211,8 @@ namespace ams::runx::applet::sf::impl {
             std::unique_ptr<u8[]> m_snapshot;
             size_t m_snapshot_size;
             ::Service m_object;
-            bool m_reply_converted;
         public:
-            StorageAccessorImpl(const std::shared_ptr<::Service> &session, const sm::MitmProcessInfo &c, StorageOrigin origin, ::Service object)
-                : m_session(session), m_client_info(c), m_origin(origin), m_snapshot(), m_snapshot_size(0), m_object(object), m_reply_converted(false) { /* ... */ }
-            /* Ответный блок системного режима превращается в структуру при закрытии доступа, а если доступ
-               не закрывали командой, то при разрушении обёртки: пока объект настоящей службы ещё открыт. */
+            StorageAccessorImpl(const std::shared_ptr<::Service> &session, const sm::MitmProcessInfo &c, StorageOrigin origin, StorageImpl *owner, ::Service object);
             ~StorageAccessorImpl();
 
             Result GetSize(ams::sf::Out<s64> out);
@@ -207,13 +228,16 @@ namespace ams::runx::applet::sf::impl {
             std::shared_ptr<::Service> m_session;
             sm::MitmProcessInfo m_client_info;
             StorageOrigin m_origin;
+            u32 m_object_id;
             ::Service m_object;
         public:
-            StorageImpl(const std::shared_ptr<::Service> &session, const sm::MitmProcessInfo &c, StorageOrigin origin, ::Service object)
-                : m_session(session), m_client_info(c), m_origin(origin), m_object(object) { /* ... */ }
-            ~StorageImpl() { serviceClose(std::addressof(m_object)); }
+            StorageImpl(const std::shared_ptr<::Service> &session, const sm::MitmProcessInfo &c, StorageOrigin origin, u32 object_id, ::Service object);
+            ~StorageImpl();
 
             Result Open(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorageAccessor>> out);
+
+            /* Объект настоящей службы: через него модуль читает ответ апплета, когда готовит ответ вместо него. */
+            ::Service &Object() { return m_object; }
     };
 
     static_assert(ams::runx::applet::sf::IsIStorage<StorageImpl>);
@@ -232,8 +256,9 @@ namespace ams::runx::applet::sf::impl {
             Result PopInteractiveInData(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out);
             Result PopExtraStorage(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out);
 
-            /* Наблюдатель: запрос передаётся настоящей службе без обработки. Настоящий запрос несёт объект
-               входа и до обработчика не доходит: его записывает в журнал защита. */
+            /* Передача блока ответа. Настоящий запрос несёт объект входа, его принимает собственный вид
+               команды в защите и вызывает этот обработчик. Обработчик либо заменяет ответ апплета собственным
+               блоком, либо передаёт запрос настоящей службе без обработки. */
             Result PushOutData();
 
         private:
@@ -250,8 +275,13 @@ namespace ams::runx::applet::sf::impl {
             ::Service m_object;
         public:
             LibraryAppletCreatorImpl(const std::shared_ptr<::Service> &session, const sm::MitmProcessInfo &c, ::Service object)
-                : m_session(session), m_client_info(c), m_object(object) { /* ... */ }
-            ~LibraryAppletCreatorImpl() { serviceClose(std::addressof(m_object)); }
+                : m_session(session), m_client_info(c), m_object(object) {
+                NoteReplyCreator(std::addressof(m_object));
+            }
+            ~LibraryAppletCreatorImpl() {
+                ForgetReplyCreator(std::addressof(m_object));
+                serviceClose(std::addressof(m_object));
+            }
 
             Result CreateStorage(s64 size, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out);
     };
@@ -367,6 +397,57 @@ namespace ams::runx::sf::impl {
             return std::tuple{
                 DeclaredVariant<Method, Concrete, Arguments...>::Make(),
                 CommandVariant<&GuardedCommand::InvokeWithMapBuffer, std::tuple<s64, const ams::sf::OutBuffer &>>{},
+            };
+        }
+    };
+
+    /* Параметры запроса передачи блока ответа, которые собственный вид команды передаёт обработчику через
+       интерфейс: номер объекта входа и место заголовка ответа. Заполняются на время вызова обработчика;
+       за его пределами место заголовка пусто. Защищённые команды обслуживает один поток менеджера апплета. */
+    inline constinit u32 g_push_out_storage_id = 0;
+    inline constinit ::CmifOutHeader **g_push_out_header = nullptr;
+
+    /* Передача блока ответа (команда 1 собственного доступа): запрос несёт объект входа, который закреплённая
+       версия библиотеки не разбирает. Первый вид запроса обрабатывается собственным обработчиком: он читает
+       номер объекта входа из заголовка домена и вызывает обработчик команды, а тот либо заменяет ответ апплета
+       собственным блоком, либо передаёт запрос настоящей службе. Второй вид, объявление без аргументов,
+       достаётся только запросу без объекта входа. */
+    template<>
+    struct GuardedCommand<ams::runx::applet::sf::ILibraryAppletSelfAccessor, 1> {
+        using Interface = ams::runx::applet::sf::ILibraryAppletSelfAccessor;
+
+        /* Сообщение домена с одним объектом входа, без данных команды, буферов и дескрипторов. */
+        static Result FitsPushOutData(const ams::sf::cmif::ServiceDispatchContext &ctx, const ams::sf::cmif::PointerAndSize &in_raw_data) {
+            R_UNLESS(ctx.processor != nullptr, ams::sf::hipc::ResultTargetNotDomain());
+
+            constexpr size_t HeadersSize = sizeof(::CmifDomainInHeader) + sizeof(::CmifInHeader);
+            const auto *domain_header = reinterpret_cast<const ::CmifDomainInHeader *>(in_raw_data.GetAddress() - HeadersSize);
+            R_UNLESS(domain_header->type == ::CmifDomainRequestType_SendMessage, ams::sf::cmif::ResultInvalidInHeader());
+            R_UNLESS(in_raw_data.GetSize() == 0, ams::sf::cmif::ResultInvalidHeaderSize());
+            R_UNLESS(domain_header->num_in_objects == 1, ams::sf::cmif::ResultInvalidNumInObjects());
+
+            const auto &meta = ctx.request.meta;
+            const bool has_extras = meta.send_pid
+                                 || meta.num_send_statics != 0 || meta.num_send_buffers != 0 || meta.num_recv_buffers != 0 || meta.num_exch_buffers != 0
+                                 || meta.num_copy_handles != 0 || meta.num_move_handles != 0;
+            R_UNLESS(!has_extras, ams::sf::hipc::ResultInvalidCmifRequest());
+            R_SUCCEED();
+        }
+
+        static Result RunPushOutData(::CmifOutHeader **out_header_ptr, ams::sf::cmif::ServiceDispatchContext &ctx, const ams::sf::cmif::PointerAndSize &in_raw_data) {
+            /* Номер объекта входа стоит сразу за сообщением команды, то есть у обработчика перед данными команды. */
+            u32 storage_id;
+            std::memcpy(std::addressof(storage_id), reinterpret_cast<const void *>(in_raw_data.GetAddress()), sizeof(storage_id));
+            g_push_out_storage_id = storage_id;
+            g_push_out_header     = out_header_ptr;
+            R_RETURN(static_cast<Interface *>(ctx.srv_obj)->PushOutData());
+        }
+
+        template<auto Method, typename Concrete, typename... Arguments>
+        static constexpr auto GetVariants() {
+            return std::tuple{
+                RawCommandVariant<&GuardedCommand::FitsPushOutData, &GuardedCommand::RunPushOutData>{},
+                DeclaredVariant<Method, Concrete, Arguments...>::Make(),
             };
         }
     };

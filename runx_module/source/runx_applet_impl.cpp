@@ -17,6 +17,7 @@
 #include "shim/applet_shim.h"
 #include "runx_process_filter.hpp"
 #include "runx_host_rules.hpp"
+#include "runx_results.hpp"
 #include <stratosphere.hpp>
 
 /* Трассировка команд включается файлом log-commands.flag. Пока она выключена, макрос сводится к одной проверке флага. */
@@ -148,17 +149,17 @@ namespace {
         return template_text != nullptr && std::strncmp(template_text, "https://", 8) == 0;
     }
 
-    /* Системный режим и преобразование ответа выключены, пока вид запросов цепочки ответа не сверён
-       с настоящими: сборка наблюдательная. Вид апплета остаётся «вход в аккаунт», апплет отказывает адрес
-       на чужом имени до сети, как в сборке 0.2.11, и возвращает вызывающему обычную структуру. */
-    constexpr bool kSystemWebModeEnabled = false;
+    /* Системный режим включён (сборка 0.2.16): данные запуска переводятся на вид «общая страница» с флагом
+       новостей, когда адрес страницы открыт по HTTPS на чужом имени, а ответ апплета списком записей
+       заменяется при передаче блока структурой вида «вход в аккаунт». */
+    constexpr bool kSystemWebModeEnabled = true;
 
     /* Адрес страницы переведён на HTTPS-шаблон с чужим именем: собственный список апплета такое имя
        не пускает, поэтому данные запуска принимают вид официального системного запуска с флагом новостей
        (открытое описание, libnx webNewsCreate): вид апплета «общая страница», домен входного адреса
        разрешается автоматически. Ответ такого апплета список записей; он превращается в структуру, когда
        апплет закрывает доступ к своему блоку ответа. */
-    [[maybe_unused]] void SwitchToSystemWebMode(u64 program_id, uint8_t *data, size_t size, uint32_t kind_before) {
+    void SwitchToSystemWebMode(u64 program_id, uint8_t *data, size_t size, uint32_t kind_before) {
         const auto pid = static_cast<unsigned long>(program_id);
         struct Flag {
             uint16_t type;
@@ -190,44 +191,119 @@ namespace {
         ams::runx::LogLine("Процесс %016lx: ответ апплета будет преобразован из списка записей в структуру вида «вход в аккаунт»", pid);
     }
 
-    /* Читает ответ апплета через доступ к его блоку, превращает список записей в структуру и записывает
-       её обратно. Возвращает true, если ответ изменён. Содержимое адреса возврата в журнал не пишется:
-       в нём код авторизации. */
-    bool ConvertReplyByAccess(u64 program_id, ::Service &accessor) {
-        const auto pid = static_cast<unsigned long>(program_id);
+    /* Буферы ответа апплета: его список записей и структура для вызывающего процесса. Статические: на пути
+       запроса память не выделяется, а 12 КБ в статической памяти в пределы укладываются. */
+    uint8_t g_applet_reply[runx::web_arg::TlvStorageSize];
+    uint8_t g_common_reply[runx::web_arg::CommonReplySize];
 
-        s64 size = 0;
-        Result result = runxStorageGetSize_sfMitm(std::addressof(accessor), std::addressof(size));
-        if (R_FAILED(result) || size <= 0 || static_cast<u64>(size) > 2 * runx::web_arg::CommonReplySize) {
-            return false;
+    /* Создатель апплетов текущего запуска: у него создаётся собственный блок ответа. */
+    ::Service *g_reply_creator = nullptr;
+
+    struct ReplyStorageEntry {
+        u32 object_id;
+        StorageImpl *storage;
+    };
+
+    constexpr size_t ReplyStorageMax = 8;
+    ReplyStorageEntry g_reply_storages[ReplyStorageMax];
+
+    struct ReplyAccessorEntry {
+        StorageImpl *storage;
+        ::Service *accessor;
+    };
+
+    constexpr size_t ReplyAccessorMax = 8;
+    ReplyAccessorEntry g_reply_accessors[ReplyAccessorMax];
+
+    /* Готовит ответ вызывающему процессу вместо ответа апплета. Читает список записей из блока апплета,
+       собирает структуру вида «вход в аккаунт» и записывает её в новый блок, созданный у создателя
+       апплетов. Новый объект настоящей службы возвращается открытым: вызывающий код передаёт его
+       собственным доступом и закрывает. Содержимое адреса возврата в журнал не пишется: в нём код
+       авторизации. */
+    Result SubstituteReply(u64 program_id, StorageImpl &storage, ::Service *out_replacement) {
+        const auto pid = static_cast<unsigned long>(program_id);
+        ::Service &real = storage.Object();
+
+        /* Сначала свой доступ к блоку. Если служба не открывает второй доступ, читается через доступ
+           апплета, пока тот его не освободил: копия описателя, закрывать её нельзя. */
+        ::Service access{};
+        bool own_access = true;
+        Result result = runxStorageOpen_sfMitm(std::addressof(real), std::addressof(access));
+        if (R_FAILED(result)) {
+            ::Service *live = FindReplyAccessor(std::addressof(storage));
+            if (live == nullptr) {
+                ams::runx::LogLine("Процесс %016lx: не открылся доступ к блоку ответа апплета, ошибка %u-%u",
+                                   pid, static_cast<unsigned>(result.GetModule()), static_cast<unsigned>(result.GetDescription()));
+                return result;
+            }
+            access      = *live;
+            own_access  = false;
+            ams::runx::LogLine("Процесс %016lx: свой доступ к блоку ответа не открылся (ошибка %u-%u), ответ читается через доступ апплета",
+                               pid, static_cast<unsigned>(result.GetModule()), static_cast<unsigned>(result.GetDescription()));
         }
 
-        const size_t length = static_cast<size_t>(size);
-        std::unique_ptr<u8[]> reply = std::make_unique<u8[]>(length);
-        std::unique_ptr<u8[]> common = std::make_unique<u8[]>(length);
-        result = runxStorageRead_sfMitm(std::addressof(accessor), 0, reply.get(), length);
+        s64 size = 0;
+        result = runxStorageGetSize_sfMitm(std::addressof(access), std::addressof(size));
+        size_t length = 0;
+        if (R_SUCCEEDED(result) && size > 0) {
+            length = std::min<size_t>(static_cast<u64>(size), sizeof(g_applet_reply));
+            result = runxStorageRead_sfMitm(std::addressof(access), 0, g_applet_reply, length);
+        }
+        if (own_access) {
+            serviceClose(std::addressof(access));
+        }
         if (R_FAILED(result)) {
-            ams::runx::LogLine("Процесс %016lx: не прочитался блок ответа апплета, ошибка %u-%u. Ответ оставлен прежним",
+            ams::runx::LogLine("Процесс %016lx: не прочитался блок ответа апплета, ошибка %u-%u",
                                pid, static_cast<unsigned>(result.GetModule()), static_cast<unsigned>(result.GetDescription()));
-            return false;
+            return result;
+        }
+        if (length == 0) {
+            ams::runx::LogLine("Процесс %016lx: блок ответа апплета пуст, ответ не заменён", pid);
+            return runx::ResultAppletReplyNotRecognized();
         }
 
         runx::web_arg::TlvReply parsed{};
-        if (!runx::web_arg::ParseTlvReply(reply.get(), length, std::addressof(parsed))) {
-            return false;
+        if (!runx::web_arg::ParseTlvReply(g_applet_reply, length, std::addressof(parsed))) {
+            ams::runx::LogLine("Процесс %016lx: ответ апплета не похож на список записей, ответ не заменён", pid);
+            return runx::ResultAppletReplyNotRecognized();
         }
 
-        runx::web_arg::BuildCommonReply(common.get(), length, parsed.exit_reason, parsed.has_url ? reply.get() + parsed.url_offset : nullptr, parsed.url_size);
-        result = runxStorageWrite_sfMitm(std::addressof(accessor), 0, common.get(), length);
+        const size_t url_length = parsed.has_url ? runx::web_arg::TextLength(g_applet_reply + parsed.url_offset, parsed.url_size) : 0;
+        ams::runx::LogLine("Процесс %016lx: ответ апплета разобран: причина выхода %u, адрес возврата %s (%u знаков, не записывается)",
+                           pid, static_cast<unsigned>(parsed.exit_reason), parsed.has_url ? "есть" : "нет", static_cast<unsigned>(url_length));
+        runx::web_arg::BuildCommonReply(g_common_reply, sizeof(g_common_reply), parsed.exit_reason,
+                                        parsed.has_url ? g_applet_reply + parsed.url_offset : nullptr, parsed.url_size);
+
+        if (g_reply_creator == nullptr) {
+            ams::runx::LogLine("Процесс %016lx: создатель апплетов текущего запуска не известен, собственный блок не создан", pid);
+            return runx::ResultAppletReplyNotRecognized();
+        }
+
+        ::Service replacement{};
+        result = runxCreatorCreateStorage_sfMitm(g_reply_creator, static_cast<s64>(sizeof(g_common_reply)), std::addressof(replacement));
         if (R_FAILED(result)) {
-            ams::runx::LogLine("Процесс %016lx: не записался преобразованный ответ апплета, ошибка %u-%u. Ответ оставлен прежним",
+            ams::runx::LogLine("Процесс %016lx: настоящая служба не создала собственный блок ответа, ошибка %u-%u",
                                pid, static_cast<unsigned>(result.GetModule()), static_cast<unsigned>(result.GetDescription()));
-            return false;
+            return result;
         }
 
-        ams::runx::LogLine("Процесс %016lx: ответ апплета преобразован из списка записей в структуру: причина выхода %u, адрес возврата %s",
-                           pid, static_cast<unsigned>(parsed.exit_reason), parsed.has_url ? "передан" : "отсутствует");
-        return true;
+        ::Service write_access{};
+        result = runxStorageOpen_sfMitm(std::addressof(replacement), std::addressof(write_access));
+        if (R_SUCCEEDED(result)) {
+            result = runxStorageWrite_sfMitm(std::addressof(write_access), 0, g_common_reply, sizeof(g_common_reply));
+            serviceClose(std::addressof(write_access));
+        }
+        if (R_FAILED(result)) {
+            ams::runx::LogLine("Процесс %016lx: не записался собственный блок ответа, ошибка %u-%u. Блок закрыт",
+                               pid, static_cast<unsigned>(result.GetModule()), static_cast<unsigned>(result.GetDescription()));
+            serviceClose(std::addressof(replacement));
+            return result;
+        }
+
+        *out_replacement = replacement;
+        ams::runx::LogLine("Процесс %016lx: собственный блок ответа создан размером %u и записан, номер объекта у настоящей службы %u",
+                           pid, static_cast<unsigned>(sizeof(g_common_reply)), static_cast<unsigned>(::serviceGetObjectId(out_replacement)));
+        R_SUCCEED();
     }
 
     /* Меняет адрес страницы по правилам из hosts.txt и пишет итог: адреса без параметров запроса. */
@@ -280,15 +356,111 @@ namespace {
 
 }
 
+StorageAccessorImpl::StorageAccessorImpl(const std::shared_ptr<::Service> &session, const sm::MitmProcessInfo &c, StorageOrigin origin, StorageImpl *owner, ::Service object)
+    : m_session(session), m_client_info(c), m_origin(origin), m_snapshot(), m_snapshot_size(0), m_object(object)
+{
+    if (m_origin == StorageOrigin::AppletOut) {
+        RegisterReplyAccessor(owner, std::addressof(m_object));
+    }
+}
+
 StorageAccessorImpl::~StorageAccessorImpl() {
-    /* Доступ не закрывали командой (апплет просто освободил объект): ответ меняется здесь,
-       пока объект настоящей службы ещё открыт. */
-    if (m_origin == StorageOrigin::AppletOut && !m_reply_converted && g_reply_needs_conversion) {
-        if (ConvertReplyByAccess(m_client_info.program_id.value, m_object)) {
-            ams::runx::LogLine("Процесс %016lx: ответ апплета преобразован при освобождении доступа к блоку", static_cast<unsigned long>(m_client_info.program_id.value));
-        }
+    if (m_origin == StorageOrigin::AppletOut) {
+        UnregisterReplyAccessor(std::addressof(m_object));
     }
     serviceClose(std::addressof(m_object));
+}
+
+StorageImpl::StorageImpl(const std::shared_ptr<::Service> &session, const sm::MitmProcessInfo &c, StorageOrigin origin, u32 object_id, ::Service object)
+    : m_session(session), m_client_info(c), m_origin(origin), m_object_id(object_id), m_object(object)
+{
+    if (m_origin == StorageOrigin::AppletOut) {
+        RegisterReplyStorage(this, m_object_id);
+    }
+}
+
+StorageImpl::~StorageImpl() {
+    if (m_origin == StorageOrigin::AppletOut) {
+        UnregisterReplyStorage(this);
+    }
+    serviceClose(std::addressof(m_object));
+}
+
+void RegisterReplyStorage(StorageImpl *storage, u32 object_id) {
+    for (size_t index = 0; index < ReplyStorageMax; index++) {
+        if (g_reply_storages[index].storage == nullptr) {
+            g_reply_storages[index] = ReplyStorageEntry{object_id, storage};
+            return;
+        }
+    }
+    ams::runx::LogLine("Реестр блоков ответа полон: блок %u не записан в него", static_cast<unsigned>(object_id));
+}
+
+void UnregisterReplyStorage(StorageImpl *storage) {
+    for (size_t index = 0; index < ReplyStorageMax; index++) {
+        if (g_reply_storages[index].storage == storage) {
+            g_reply_storages[index] = ReplyStorageEntry{0, nullptr};
+            return;
+        }
+    }
+}
+
+StorageImpl *FindReplyStorage(u32 object_id) {
+    for (size_t index = 0; index < ReplyStorageMax; index++) {
+        if (g_reply_storages[index].storage != nullptr && g_reply_storages[index].object_id == object_id) {
+            return g_reply_storages[index].storage;
+        }
+    }
+    return nullptr;
+}
+
+void RegisterReplyAccessor(StorageImpl *storage, ::Service *accessor) {
+    for (size_t index = 0; index < ReplyAccessorMax; index++) {
+        if (g_reply_accessors[index].accessor == nullptr) {
+            g_reply_accessors[index] = ReplyAccessorEntry{storage, accessor};
+            return;
+        }
+    }
+}
+
+void UnregisterReplyAccessor(::Service *accessor) {
+    for (size_t index = 0; index < ReplyAccessorMax; index++) {
+        if (g_reply_accessors[index].accessor == accessor) {
+            g_reply_accessors[index] = ReplyAccessorEntry{nullptr, nullptr};
+            return;
+        }
+    }
+}
+
+::Service *FindReplyAccessor(const StorageImpl *storage) {
+    for (size_t index = 0; index < ReplyAccessorMax; index++) {
+        if (g_reply_accessors[index].accessor != nullptr && g_reply_accessors[index].storage == storage) {
+            return g_reply_accessors[index].accessor;
+        }
+    }
+    return nullptr;
+}
+
+void NoteReplyCreator(::Service *creator) {
+    g_reply_creator = creator;
+}
+
+void ForgetReplyCreator(::Service *creator) {
+    if (g_reply_creator == creator) {
+        g_reply_creator = nullptr;
+    }
+}
+
+Result WriteEmptyReply(::CmifOutHeader **out_header_ptr, ams::sf::cmif::ServiceDispatchContext &ctx) {
+    R_UNLESS(ctx.processor != nullptr, ams::sf::hipc::ResultTargetNotDomain());
+
+    using EmptyMeta = ams::sf::impl::CommandMetaInfo<>;
+    ams::sf::impl::HipcCommandProcessor<EmptyMeta> impl_processor;
+    ctx.processor->SetImplementationProcessor(std::addressof(impl_processor));
+    const auto runtime_metadata = ctx.processor->GetRuntimeMetadata();
+    ams::sf::cmif::PointerAndSize out_raw_data;
+    ctx.processor->PrepareForReply(ctx, out_raw_data, runtime_metadata);
+    R_RETURN(ams::sf::impl::GetCmifOutHeaderPointer(out_header_ptr, out_raw_data));
 }
 
 /* Пишет в журнал структуру блока данных апплета и возвращает разбор. Адреса записываются без параметров
@@ -375,16 +547,6 @@ Result StorageAccessorImpl::GetSize(ams::sf::Out<s64> out) {
 Result StorageAccessorImpl::Close() {
     RUNX_TRACE("доступ к блоку", "Close");
 
-    /* Системный режим: апплет записал ответ списком записей и закрывает доступ. Ответ превращается
-       в структуру, пока доступ открыт, то есть до того, как апплет передаст блок вызывающему. */
-    if (m_origin == StorageOrigin::AppletOut && g_reply_needs_conversion && !m_reply_converted) {
-        m_reply_converted = ConvertReplyByAccess(m_client_info.program_id.value, m_object);
-        if (!m_reply_converted) {
-            ams::runx::LogLine("Процесс %016lx: ответ апплета в закрываемом блоке не похож на список записей, оставлен прежним",
-                               static_cast<unsigned long>(m_client_info.program_id.value));
-        }
-    }
-
     if (m_origin == StorageOrigin::AppletOut) {
         ams::runx::LogLine("Процесс %016lx: апплет закрыл доступ к ответному блоку командой", static_cast<unsigned long>(m_client_info.program_id.value));
     }
@@ -468,7 +630,7 @@ Result StorageImpl::Open(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::
 
     /* Команда без отказа «нет данных»: любой отказ настоящей службы здесь неожидан и пишется в журнал. */
     const Result result = ForwardAndWrapObject<IStorageAccessor, StorageAccessorImpl>(out, m_client_info.program_id.value, "блок данных", "Open",
-                                                                                       m_session, std::addressof(m_object), m_client_info, m_origin);
+                                                                                       m_session, std::addressof(m_object), m_client_info, m_origin, this);
     if (R_SUCCEEDED(result)) {
         ams::runx::LogLine("Процесс %016lx: открыт доступ к %s блоку, объект обёрнут",
                            static_cast<unsigned long>(m_client_info.program_id.value), StorageOriginName(m_origin));
@@ -491,11 +653,57 @@ Result LibraryAppletSelfAccessorImpl::PopExtraStorage(ams::sf::Out<ams::sf::Shar
 Result LibraryAppletSelfAccessorImpl::PushOutData() {
     RUNX_TRACE("доступ апплета", "PushOutData");
 
-    /* Наблюдатель. Настоящий запрос несёт объект входа (блок ответа), защита его не принимает и передаёт
-       запрос настоящей службе до обработчика. Обработчик достаётся только запросу без объекта входа. */
-    ams::runx::LogLine("Процесс %016lx: апплет передаёт блок ответа собственным доступом. Запрос передан настоящей службе без обработки",
-                       static_cast<unsigned long>(m_client_info.program_id.value));
-    R_RETURN(sm::mitm::ResultShouldForwardToSession());
+    const auto pid = static_cast<unsigned long>(m_client_info.program_id.value);
+    ::CmifOutHeader **out_header = ams::runx::sf::impl::g_push_out_header;
+    const u32 storage_id         = ams::runx::sf::impl::g_push_out_storage_id;
+    ams::runx::sf::impl::g_push_out_header = nullptr;
+
+    /* Запрос без объекта входа: ему неоткуда знать место заголовка ответа, запрос передаётся службе. */
+    if (out_header == nullptr) {
+        R_RETURN(sm::mitm::ResultShouldForwardToSession());
+    }
+
+    StorageImpl *storage = FindReplyStorage(storage_id);
+    if (storage == nullptr) {
+        ams::runx::LogLine("Процесс %016lx: апплет передаёт блок %u собственным доступом: это не блок ответа, созданный при этом запуске через модуль. Запрос передан настоящей службе без обработки",
+                           pid, static_cast<unsigned>(storage_id));
+        R_RETURN(sm::mitm::ResultShouldForwardToSession());
+    }
+
+    if (!g_reply_needs_conversion) {
+        ams::runx::LogLine("Процесс %016lx: апплет передаёт блок ответа %u собственным доступом, ответ не заменяется. Запрос передан настоящей службе без обработки",
+                           pid, static_cast<unsigned>(storage_id));
+        R_RETURN(sm::mitm::ResultShouldForwardToSession());
+    }
+
+    /* Системный режим: апплет записал ответ списком записей. Вызывающему нужна структура, и модуль
+       передаёт ему собственный блок вместо блока апплета. При любой ошибке апплет передаёт свой блок
+       без обработки. */
+    ::Service replacement{};
+    Result result = SubstituteReply(m_client_info.program_id.value, *storage, std::addressof(replacement));
+    if (R_SUCCEEDED(result)) {
+        const u32 replacement_id = ::serviceGetObjectId(std::addressof(replacement));
+        result = runxPushOutData_sfMitm(std::addressof(m_object), std::addressof(replacement));
+        ::serviceClose(std::addressof(replacement));
+        if (R_SUCCEEDED(result)) {
+            ams::runx::LogLine("Процесс %016lx: вызывающему передан собственный блок %u вместо блока апплета %u",
+                               pid, static_cast<unsigned>(replacement_id), static_cast<unsigned>(storage_id));
+        }
+    }
+    if (R_FAILED(result)) {
+        ams::runx::LogLine("Процесс %016lx: ответ апплета не заменён, ошибка %u-%u. Блок апплета %u передан настоящей службе без обработки",
+                           pid, static_cast<unsigned>(result.GetModule()), static_cast<unsigned>(result.GetDescription()),
+                           static_cast<unsigned>(storage_id));
+        R_RETURN(sm::mitm::ResultShouldForwardToSession());
+    }
+
+    /* Запрос выполнен сам: клиенту отправляется успех без данных. */
+    ams::sf::cmif::ServiceDispatchContext *ctx = ams::runx::sf::impl::GetMutableDispatchContext();
+    if (ctx == nullptr) {
+        ams::runx::LogLine("Процесс %016lx: нет контекста команды для ответа о передаче блока", pid);
+        R_RETURN(runx::ResultAppletReplyNotRecognized());
+    }
+    R_RETURN(WriteEmptyReply(out_header, *ctx));
 }
 
 Result LibraryAppletSelfAccessorImpl::PopStorage(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out, StorageOrigin origin, const char *command) {
@@ -512,7 +720,7 @@ Result LibraryAppletSelfAccessorImpl::PopStorage(ams::sf::Out<ams::sf::SharedPoi
     ams::runx::LogLine("Процесс %016lx: получен %s блок данных апплета, при первом чтении блок разбирается для журнала, имя сервера в адресе страницы заменяется по правилам hosts.txt",
                        pid, StorageOriginName(origin));
 
-    if (!EmplaceWrappedObject<IStorage, StorageImpl>(out, std::addressof(out_tmp), m_session, m_client_info, origin)) {
+    if (!EmplaceWrappedObject<IStorage, StorageImpl>(out, std::addressof(out_tmp), m_session, m_client_info, origin, 0u)) {
         R_RETURN(ams::sf::cmif::ResultOutOfDomainEntries());
     }
 
@@ -658,16 +866,25 @@ Result ForwardCurrentRequest(u64 program_id, const char *object_name, const char
 Result LibraryAppletCreatorImpl::CreateStorage(s64 size, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out) {
     RUNX_TRACE("создатель апплетов", "CreateStorage");
 
-    /* Блок, который апплет создаёт для своего ответа: он оборачивается, чтобы видеть цепочку ответа
-       (открытие доступа, запись, закрытие) и чтобы при закрытии доступа ответ списком записей мог
-       превратиться в структуру. */
-    const Result result = ForwardAndWrapObject<IStorage, StorageImpl>(out, m_client_info.program_id.value, "создатель апплетов", "CreateStorage",
-                                                                       m_session, std::addressof(m_object), m_client_info, StorageOrigin::AppletOut);
-    if (R_SUCCEEDED(result)) {
-        ams::runx::LogLine("Процесс %016lx: апплет создал блок ответа размером %lld, объект обёрнут",
-                           static_cast<unsigned long>(m_client_info.program_id.value), static_cast<long long>(size));
+    const auto pid = static_cast<unsigned long>(m_client_info.program_id.value);
+
+    /* Запрос уходит настоящей службе байт в байт, до любых исходящих запросов с этого потока.
+       Обёртка нужна, чтобы блок попал в реестр блоков ответа: при передаче блока вызывающему модуль
+       заменит его собственным. */
+    R_TRY(ForwardCurrentRequest(pid, "создатель апплетов", "CreateStorage", std::addressof(m_object), true));
+
+    ::Service storage{};
+    R_TRY(ReadForwardedObjectResponse(std::addressof(storage), std::addressof(m_object), "CreateStorage", true));
+
+    const u32 storage_id = ::serviceGetObjectId(std::addressof(storage));
+    if (!EmplaceWrappedObject<IStorage, StorageImpl>(out, std::addressof(storage), m_session, m_client_info, StorageOrigin::AppletOut, storage_id)) {
+        serviceClose(std::addressof(storage));
+        R_RETURN(ams::sf::cmif::ResultOutOfDomainEntries());
     }
-    R_RETURN(result);
+
+    ams::runx::LogLine("Процесс %016lx: апплет создал блок ответа размером %lld, номер объекта у настоящей службы %u, объект обёрнут",
+                       pid, static_cast<long long>(size), static_cast<unsigned>(storage_id));
+    R_SUCCEED();
 }
 
 Result AppletProxiesServiceImpl::OpenLibraryAppletProxy(const ams::sf::ClientProcessId &client_pid, ams::sf::CopyHandle &&process_handle, const ams::sf::InBuffer &attribute, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletProxy>> out) {

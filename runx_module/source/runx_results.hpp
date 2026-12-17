@@ -26,6 +26,9 @@ namespace ams::runx {
     /* После записи файл аренды содержит не то, что было в него записано. */
     R_DEFINE_ERROR_RESULT(EnableFileUnverified, 2);
 
+    /* Ответ апплета не похож на список записей или не прочитался: модуль не подменяет то, чего не понял. */
+    R_DEFINE_ERROR_RESULT(AppletReplyNotRecognized, 3);
+
     /* Результат ssl 123-204 (ResultIoWouldBlock): в неблокирующем режиме служба ждёт данные, итога рукопожатия ещё нет. */
     constexpr inline Result SslResultIoWouldBlock = ::ams::result::impl::ResultTraits::MakeValue(123, 204);
 

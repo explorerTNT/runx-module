@@ -678,6 +678,9 @@ inline ByteEntryReport SetOrAppendByteEntry(uint8_t *data, size_t size, const Bl
     return report;
 }
 
+/* Хранилище ответа апплета в виде списка записей (открытое описание, WebCommonTLVStorage). */
+constexpr size_t TlvStorageSize = 0x2000;
+
 /* Ответ апплета в виде структуры, которого ждёт вызывающий процесс вида «вход в аккаунт». */
 constexpr size_t CommonReplyUrlOffset = 8;
 constexpr size_t CommonReplyUrlSize   = 0x1000;
