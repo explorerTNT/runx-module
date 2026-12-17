@@ -531,6 +531,17 @@ Result LibraryAppletProxyImpl::OpenLibraryAppletSelfAccessor(ams::sf::Out<ams::s
     R_RETURN(result);
 }
 
+Result LibraryAppletProxyImpl::GetLibraryAppletCreator(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletCreator>> out) {
+    RUNX_TRACE("прокси апплета", "GetLibraryAppletCreator");
+
+    const Result result = ForwardAndWrapObject<ILibraryAppletCreator, LibraryAppletCreatorImpl>(out, m_client_info.program_id.value, "прокси апплета", "GetLibraryAppletCreator",
+                                                                                                   m_session, std::addressof(m_object), m_client_info);
+    if (R_SUCCEEDED(result)) {
+        ams::runx::LogLine("Процесс %016lx: открыт создатель апплетов, объект обёрнут", static_cast<unsigned long>(m_client_info.program_id.value));
+    }
+    R_RETURN(result);
+}
+
 Result ReadForwardedObjectResponse(::Service *out_object, ::Service *parent, const char *command, bool may_forward) {
     /* Сеанс доменный, если у объекта есть номер: и у корневого объекта, и у объектов-подслужб.
        Функция serviceIsDomain признаёт доменом только корневой объект. */
@@ -644,16 +655,16 @@ Result ForwardCurrentRequest(u64 program_id, const char *object_name, const char
     R_RETURN(result);
 }
 
-Result LibraryAppletProxyImpl::CreateStorage(s64 size, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out) {
-    RUNX_TRACE("прокси апплета", "CreateStorage");
+Result LibraryAppletCreatorImpl::CreateStorage(s64 size, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out) {
+    RUNX_TRACE("создатель апплетов", "CreateStorage");
 
     /* Блок, который апплет создаёт для своего ответа: он оборачивается, чтобы видеть цепочку ответа
        (открытие доступа, запись, закрытие) и чтобы при закрытии доступа ответ списком записей мог
        превратиться в структуру. */
-    const Result result = ForwardAndWrapObject<IStorage, StorageImpl>(out, m_client_info.program_id.value, "прокси апплета", "CreateStorage",
+    const Result result = ForwardAndWrapObject<IStorage, StorageImpl>(out, m_client_info.program_id.value, "создатель апплетов", "CreateStorage",
                                                                        m_session, std::addressof(m_object), m_client_info, StorageOrigin::AppletOut);
     if (R_SUCCEEDED(result)) {
-        ams::runx::LogLine("Процесс %016lx: апплет создал блок ответа (размер %lld), объект обёрнут",
+        ams::runx::LogLine("Процесс %016lx: апплет создал блок ответа размером %lld, объект обёрнут",
                            static_cast<unsigned long>(m_client_info.program_id.value), static_cast<long long>(size));
     }
     R_RETURN(result);

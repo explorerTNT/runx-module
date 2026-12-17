@@ -26,6 +26,9 @@
    Команда 1 собственного доступа (передача блока ответа) служит наблюдателем: запрос несёт объект входа,
    а закреплённая версия библиотеки объекты входа не разбирает, поэтому защита пишет в журнал служебные поля
    и номер объекта входа и передаёт запрос настоящей службе без обработки.
+   Блок ответа апплет создаёт у создателя апплетов (команда 11 прокси, объект ILibraryAppletCreator,
+   его команда 10): этот блок оборачивается, чтобы при закрытии доступа к нему ответ списком записей
+   мог превратиться в структуру.
    Интерфейсы и номера команд по открытому описанию служб менеджера апплетов.
    Каждая команда защищена (runx_sf_guard.hpp): запрос, который не подходит под объявление, передаётся
    настоящей службе без обработки, а его служебные поля пишутся в журнал. Ошибка в объявлении команды
@@ -56,8 +59,20 @@ AMS_SF_DEFINE_MITM_INTERFACE(ams::runx::applet::sf, IStorage, AMS_INTERFACE_ISTO
 
 AMS_SF_DEFINE_MITM_INTERFACE(ams::runx::applet::sf, ILibraryAppletSelfAccessor, AMS_INTERFACE_ILIBRARYAPPLETSELFACCESSOR_INFO, 0x5258A003)
 
+/* Создатель библиотечных апплетов: объект, который библиотечный апплет получает от прокси командой 11.
+       Здесь апплет создаёт блок для своего ответа (команда 10, размер 64 бита; открытое описание libnx,
+       appletCreateStorage). Остальные команды передаются настоящей службе. */
+#define AMS_INTERFACE_ILIBRARYAPPLETCREATOR_INFO(C, H) \
+    AMS_SF_METHOD_INFO(C, H, 10, Result, CreateStorage, (s64 size, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out), (size, out))
+
+AMS_SF_DEFINE_MITM_INTERFACE(ams::runx::applet::sf, ILibraryAppletCreator, AMS_INTERFACE_ILIBRARYAPPLETCREATOR_INFO, 0x5258A006)
+
+/* Прокси библиотечного апплета, полученный командой 201 службы. Для библиотечного апплета его команды
+       возвращают служебные интерфейсы (11 создатель апплетов, 20 собственный доступ). Создание блока
+       командой 10 относится к прокси приложения: в этом прокси за командой 10 закреплён контроллер
+       завершения процесса (проверка 0.2.14: запрос без данных, ответ объект). */
 #define AMS_INTERFACE_ILIBRARYAPPLETPROXY_INFO(C, H) \
-    AMS_SF_METHOD_INFO(C, H, 10, Result, CreateStorage, (s64 size, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out), (size, out)) \
+    AMS_SF_METHOD_INFO(C, H, 11, Result, GetLibraryAppletCreator, (ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletCreator>> out), (out)) \
     AMS_SF_METHOD_INFO(C, H, 20, Result, OpenLibraryAppletSelfAccessor, (ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletSelfAccessor>> out), (out))
 
 AMS_SF_DEFINE_MITM_INTERFACE(ams::runx::applet::sf, ILibraryAppletProxy, AMS_INTERFACE_ILIBRARYAPPLETPROXY_INFO, 0x5258A002)
@@ -227,6 +242,22 @@ namespace ams::runx::applet::sf::impl {
 
     static_assert(ams::runx::applet::sf::IsILibraryAppletSelfAccessor<LibraryAppletSelfAccessorImpl>);
 
+    /* Обёртка создателя библиотечных апплетов: здесь апплет создаёт блок для своего ответа. */
+    class LibraryAppletCreatorImpl {
+        protected:
+            std::shared_ptr<::Service> m_session;
+            sm::MitmProcessInfo m_client_info;
+            ::Service m_object;
+        public:
+            LibraryAppletCreatorImpl(const std::shared_ptr<::Service> &session, const sm::MitmProcessInfo &c, ::Service object)
+                : m_session(session), m_client_info(c), m_object(object) { /* ... */ }
+            ~LibraryAppletCreatorImpl() { serviceClose(std::addressof(m_object)); }
+
+            Result CreateStorage(s64 size, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out);
+    };
+
+    static_assert(ams::runx::applet::sf::IsILibraryAppletCreator<LibraryAppletCreatorImpl>);
+
     class LibraryAppletProxyImpl {
         protected:
             std::shared_ptr<::Service> m_session;
@@ -237,7 +268,7 @@ namespace ams::runx::applet::sf::impl {
                 : m_session(session), m_client_info(c), m_object(object) { /* ... */ }
             ~LibraryAppletProxyImpl() { serviceClose(std::addressof(m_object)); }
 
-            Result CreateStorage(s64 size, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out);
+            Result GetLibraryAppletCreator(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletCreator>> out);
             Result OpenLibraryAppletSelfAccessor(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletSelfAccessor>> out);
     };
 
@@ -275,6 +306,7 @@ namespace ams::runx::sf::impl {
     /* Имена интерфейсов для журнала. */
     template<> struct GuardedInterfaceName<ams::runx::applet::sf::IAppletProxiesService>          { static constexpr const char *Name = "служба appletAE"; };
     template<> struct GuardedInterfaceName<ams::runx::applet::sf::ILibraryAppletProxy>            { static constexpr const char *Name = "прокси апплета"; };
+    template<> struct GuardedInterfaceName<ams::runx::applet::sf::ILibraryAppletCreator>          { static constexpr const char *Name = "создатель апплетов"; };
     template<> struct GuardedInterfaceName<ams::runx::applet::sf::ILibraryAppletSelfAccessor>     { static constexpr const char *Name = "доступ апплета"; };
     template<> struct GuardedInterfaceName<ams::runx::applet::sf::IStorage>                       { static constexpr const char *Name = "блок данных"; };
     template<> struct GuardedInterfaceName<ams::runx::applet::sf::IStorageAccessor>               { static constexpr const char *Name = "доступ к блоку"; };
@@ -300,38 +332,6 @@ namespace ams::runx::sf::impl {
             return std::tuple{
                 DeclaredVariant<Method, Concrete, Arguments...>::Make(),
                 CommandVariant<&GuardedCommand::InvokeWithoutAttribute, std::tuple<const ams::sf::ClientProcessId &, ams::sf::CopyHandle &&, OutProxy>>{},
-            };
-        }
-    };
-
-    /* Команда 10 прокси апплета (создание блока) подаётся браузером с полем размера, которое по открытому
-       описанию занимает 8 байтов, но проверка 0.2.13 показала, что запрос короче этого объявления: он прошёл
-       защиту с порогом по метаданным команды и был отвергнут библиотекой с порогом сеанса-домена. Поэтому
-       перечислены три вида: поле на 8 байтов, поле на 4 байта, поля нет. Размер модулю не нужен, он пишется
-       только в журнал. */
-    template<>
-    struct GuardedCommand<ams::runx::applet::sf::ILibraryAppletProxy, 10> {
-        using OutStorage = ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>>;
-
-        static Result InvokeWithSmallSize(ams::sf::IServiceObject *object, u32 &&size, OutStorage &&out) {
-            using Interface = ams::runx::applet::sf::ILibraryAppletProxy;
-            ams::runx::LogLine("Команда 10 прокси апплета подана с полем на 4 байта (значение %u): вид запроса отличается от открытого описания",
-                               static_cast<unsigned>(size));
-            R_RETURN(static_cast<Interface *>(object)->CreateStorage(static_cast<s64>(size), std::move(out)));
-        }
-
-        static Result InvokeWithoutSize(ams::sf::IServiceObject *object, OutStorage &&out) {
-            using Interface = ams::runx::applet::sf::ILibraryAppletProxy;
-            ams::runx::LogLine("Команда 10 прокси апплета подана без поля размера: вид запроса отличается от открытого описания");
-            R_RETURN(static_cast<Interface *>(object)->CreateStorage(-1, std::move(out)));
-        }
-
-        template<auto Method, typename Concrete, typename... Arguments>
-        static constexpr auto GetVariants() {
-            return std::tuple{
-                DeclaredVariant<Method, Concrete, Arguments...>::Make(),
-                CommandVariant<&GuardedCommand::InvokeWithSmallSize, std::tuple<u32, OutStorage>>{},
-                CommandVariant<&GuardedCommand::InvokeWithoutSize, std::tuple<OutStorage>>{},
             };
         }
     };

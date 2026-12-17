@@ -196,8 +196,10 @@ static_assert(AppletPortCount + MaxSessionsPerAppletManager <= 64, "Предел
    значение сверено с ним по исходникам (UserDataTag::Session). */
 constexpr uintptr_t SessionHolderTag = 2;
 
-void LogUnansweredRequest(bool for_applet);
-void LogSentReply();
+void LogUnansweredRequest();
+bool HasSentReply();
+void LogAppletExchange(const ams::sf::cmif::PointerAndSize &saved_message);
+void ForgetExchangeRepeat();
 
 /* Менеджер серверов модуля. Для служб ssl он принимает две службы, для апплета одну; цикл обслуживания
    и приём сеанса общие. */
@@ -260,7 +262,15 @@ void RunxServerManager<ForApplet>::LoopProcessSafely() {
         }
 
         if (is_session) {
-            LogUnansweredRequest(ForApplet);
+            LogUnansweredRequest();
+            if constexpr (ForApplet) {
+                auto *session = static_cast<ams::sf::hipc::ServerSession *>(holder);
+                if (HasSentReply()) {
+                    LogAppletExchange(this->GetSessionSavedMessageBuffer(session));
+                } else {
+                    ForgetExchangeRepeat();
+                }
+            }
         }
     }
 }
@@ -269,7 +279,7 @@ void RunxServerManager<ForApplet>::LoopProcessSafely() {
    его не удалось передать настоящей службе. Сама библиотека причину никуда не передаёт, но запрос остаётся
    в буфере потока, и по нему видно, что прислал клиент. Пишутся только служебные поля: команда, объект
    домена, буферы, дескрипторы. Данные запроса не пишутся. */
-void LogUnansweredRequest(bool for_applet) {
+void LogUnansweredRequest() {
     const ams::sf::cmif::PointerAndSize message(ams::sf::hipc::GetMessageBufferOnTls(), ams::sf::hipc::TlsMessageBufferSize);
     const auto *header = static_cast<const ::HipcHeader *>(message.GetPointer());
 
@@ -281,11 +291,6 @@ void LogUnansweredRequest(bool for_applet) {
         case ::CmifCommandType_Control:
         case ::CmifCommandType_ControlWithContext:
             break;
-        case ::CmifCommandType_Invalid:
-            if (for_applet) {
-                LogSentReply();
-            }
-            return;
         default:
             return;
     }
@@ -330,67 +335,230 @@ void LogUnansweredRequest(bool for_applet) {
                   shape, buffers[0] != '\0' ? " Буферы запроса: " : "", buffers);
 }
 
-/* Ответ, отправленный клиенту службы appletAE, когда включена трассировка команд: результат, число объектов
-   и их номера, размер данных. Номер команды к этому времени затёрт, поэтому строка показывает вид ответа
-   настоящей службы на команды, ушедшие без обработки: какие из них создают объекты. Содержимое данных
-   не пишется. Буфер потока перед приёмом запроса очищен, значит заголовок SFCO принадлежит этому ответу. */
-void LogSentReply() {
+namespace {
+
+    /* Вид ответа, лежащего в буфере потока. valid ложно, если ответа нет: буфер очищен или в нём запрос. */
+    struct ReplyView {
+        bool   valid;
+        bool   is_domain;
+        Result result;
+        u32    object_count;
+        u32    object_ids[8];
+        s64    data_bytes;
+        u32    copy_handles;
+        u32    move_handles;
+    };
+
+    ReplyView ParseSentReply() {
+        ReplyView view{};
+        void *tls = ams::sf::hipc::GetMessageBufferOnTls();
+        if (static_cast<const ::HipcHeader *>(tls)->type != ::CmifCommandType_Invalid) {
+            return view;
+        }
+
+        const ::HipcResponse response = ::hipcParseResponse(tls);
+        const u32 words               = response.num_data_words;
+
+        /* Поля ответа читаются только внутри буфера потока. */
+        const uintptr_t start = reinterpret_cast<uintptr_t>(::cmifGetAlignedDataStart(response.data_words, tls));
+        const uintptr_t end   = reinterpret_cast<uintptr_t>(tls) + ams::sf::hipc::TlsMessageBufferSize;
+        if (words < 4 || start > end || words > (end - start) / sizeof(u32)) {
+            return view;
+        }
+
+        const auto *out_header    = reinterpret_cast<const ::CmifOutHeader *>(start);
+        const auto *domain_header = reinterpret_cast<const ::CmifDomainOutHeader *>(start);
+        view.is_domain = out_header->magic != CMIF_OUT_HEADER_MAGIC;
+        if (view.is_domain) {
+            out_header = reinterpret_cast<const ::CmifOutHeader *>(start + sizeof(::CmifDomainOutHeader));
+            if (out_header->magic != CMIF_OUT_HEADER_MAGIC) {
+                return view;
+            }
+        }
+
+        view.result       = Result(out_header->result);
+        view.object_count = view.is_domain ? domain_header->num_out_objects : response.num_move_handles;
+        view.copy_handles = response.num_copy_handles;
+        view.move_handles = response.num_move_handles;
+
+        /* Номера объектов читаются только на сеансе-домене; без домена объекты уходят дескрипторами. */
+        const u32 ids_count = view.is_domain ? std::min<u32>(view.object_count, 8) : 0;
+        if (words < (view.is_domain ? 8u : 4u) + 4 * ids_count) {
+            return view;
+        }
+        for (u32 i = 0; i < ids_count; i++) {
+            std::memcpy(std::addressof(view.object_ids[i]), reinterpret_cast<const u32 *>(out_header + 1) + i, sizeof(u32));
+        }
+
+        view.data_bytes = static_cast<s64>(words) * 4
+                        - static_cast<s64>(view.is_domain ? sizeof(::CmifDomainOutHeader) : 0)
+                        - static_cast<s64>(sizeof(::CmifOutHeader)) - static_cast<s64>(ids_count) * 4;
+        view.valid = true;
+        return view;
+    }
+
+    /* Вид запроса из сохранённой копии сеанса: объект, команда, размер данных, объекты входа, дескрипторы.
+       Содержимое данных не читается. */
+    struct RequestView {
+        bool valid;
+        bool is_domain;
+        u32  object_id;
+        u32  command_id;
+        u32  data_bytes;
+        u32  in_object_count;
+        u32  in_object_ids[8];
+        u32  words;
+        u32  copy_handles;
+        u32  move_handles;
+    };
+
+    RequestView ParseSavedRequest(const ams::sf::cmif::PointerAndSize &saved) {
+        RequestView view{};
+        if (saved.GetPointer() == nullptr) {
+            return view;
+        }
+
+        const uintptr_t base = saved.GetAddress();
+        const uintptr_t end  = base + saved.GetSize();
+        const ::HipcParsedRequest request = ::hipcParseRequest(saved.GetPointer());
+        const uintptr_t words = reinterpret_cast<uintptr_t>(request.data.data_words);
+        const size_t raw_size = request.meta.num_data_words * sizeof(u32);
+        view.copy_handles = request.meta.num_copy_handles;
+        view.move_handles = request.meta.num_move_handles;
+        view.words        = request.meta.num_data_words;
+        if (raw_size < 0x10 || words < base || words + raw_size > end) {
+            return view;
+        }
+
+        const uintptr_t raw = util::AlignUp(words, 0x10);
+        const auto Read32 = [](uintptr_t address) -> u32 {
+            u32 value;
+            std::memcpy(std::addressof(value), reinterpret_cast<const void *>(address), sizeof(value));
+            return value;
+        };
+
+        /* Заголовок запроса CMIF: на сеансе-домене перед ним стоит заголовок сообщения домена. */
+        constexpr u32 CmifInHeaderMagic = util::FourCC<'S', 'F', 'C', 'I'>::Code;
+        view.is_domain = raw + 0x20 <= end && Read32(raw + 0x10) == CmifInHeaderMagic;
+        if (view.is_domain) {
+            /* Заголовок домена: тип (байт), число объектов входа (байт), размер сообщения (2 байта), объект (4 байта). */
+            const u32 head = Read32(raw);
+            view.in_object_count = (head >> 8) & 0xFF;
+            const u32 data_size  = (head >> 16) & 0xFFFF;
+            view.object_id = Read32(raw + 4);
+            view.command_id = Read32(raw + 0x18);
+            view.data_bytes = data_size >= sizeof(::CmifInHeader) ? data_size - sizeof(::CmifInHeader) : 0;
+
+            /* Объекты входа перечислены сразу за сообщением команды. */
+            const uintptr_t ids_address = raw + sizeof(::CmifDomainInHeader) + data_size;
+            const u32 count = std::min<u32>(view.in_object_count, 8);
+            if (ids_address + 4 * count <= end) {
+                for (u32 i = 0; i < count; i++) {
+                    view.in_object_ids[i] = Read32(ids_address + 4 * i);
+                }
+            }
+        } else {
+            view.command_id = Read32(raw + 8);
+            view.data_bytes = raw_size >= 0x20 ? static_cast<u32>(raw_size - 0x20) : 0;
+        }
+        view.valid = true;
+        return view;
+    }
+
+    /* Дописывает к строке номера объектов. */
+    size_t AppendIds(char *text, size_t size, size_t used, const char *title, const u32 *ids, u32 count) {
+        used += static_cast<size_t>(util::SNPrintf(text + used, size - used, "%s", title));
+        used = std::min(used, size - 1);
+        for (u32 i = 0; i < count && i < 8; i++) {
+            used += static_cast<size_t>(util::SNPrintf(text + used, size - used, "%s%u", i == 0 ? " " : ", ", static_cast<unsigned>(ids[i])));
+            used = std::min(used, size - 1);
+        }
+        return used;
+    }
+
+    /* Сжатие потока одинаковых строк: браузер опрашивает службу каждые 16 мс, и без сжатия журнал в 1 МБ
+       заполняется меньше чем за минуту (проверка 0.2.14). */
+    constinit char g_last_exchange[0x300];
+    constinit u32 g_exchange_repeat;
+
+}
+
+bool HasSentReply() {
     if (!runx::IsCommandTraceEnabled()) {
+        return false;
+    }
+    return ParseSentReply().valid;
+}
+
+/* Обмен с клиентом службы appletAE: запрос (объект, команда, размеры) и ответ (результат, объекты, размеры),
+   в одной строке. Запрос читается из сохранённой копии сеанса: она действительна, пока сеанс жив и не принял
+   следующий запрос. Вызывается только после отправки ответа, когда сеанс жив. Номера команд, ушедших без
+   обработки, видны здесь, а не в трассировке обработчиков. */
+void LogAppletExchange(const ams::sf::cmif::PointerAndSize &saved_message) {
+    const ReplyView reply = ParseSentReply();
+    if (!reply.valid) {
+        return;
+    }
+    const RequestView request = ParseSavedRequest(saved_message);
+
+    char line[0x300];
+    size_t used = 0;
+    if (request.valid) {
+        if (request.is_domain) {
+            used += static_cast<size_t>(util::SNPrintf(line + used, sizeof(line) - used, "Служба appletAE: объект %u, команда %u, данных %u байт, слов %u",
+                                                        static_cast<unsigned>(request.object_id), static_cast<unsigned>(request.command_id),
+                                                        static_cast<unsigned>(request.data_bytes), static_cast<unsigned>(request.words)));
+        } else {
+            used += static_cast<size_t>(util::SNPrintf(line + used, sizeof(line) - used, "Служба appletAE: без домена, команда %u, данных %u байт",
+                                                        static_cast<unsigned>(request.command_id), static_cast<unsigned>(request.data_bytes)));
+        }
+        used = std::min(used, sizeof(line) - 1);
+        if (request.in_object_count > 0) {
+            used = AppendIds(line, sizeof(line), used, ", объекты входа", request.in_object_ids, request.in_object_count);
+        }
+        if (request.copy_handles > 0 || request.move_handles > 0) {
+            used += static_cast<size_t>(util::SNPrintf(line + used, sizeof(line) - used, ", дескрипторы %u и %u",
+                                                        static_cast<unsigned>(request.copy_handles), static_cast<unsigned>(request.move_handles)));
+            used = std::min(used, sizeof(line) - 1);
+        }
+        used += static_cast<size_t>(util::SNPrintf(line + used, sizeof(line) - used, " -> "));
+    } else {
+        used += static_cast<size_t>(util::SNPrintf(line + used, sizeof(line) - used, "Служба appletAE: запрос не разобран -> "));
+    }
+    used = std::min(used, sizeof(line) - 1);
+
+    used += static_cast<size_t>(util::SNPrintf(line + used, sizeof(line) - used, "ответ %u-%u, объектов %u",
+                                                static_cast<unsigned>(reply.result.GetModule()), static_cast<unsigned>(reply.result.GetDescription()),
+                                                static_cast<unsigned>(reply.object_count)));
+    used = std::min(used, sizeof(line) - 1);
+    if (reply.is_domain && reply.object_count > 0) {
+        used = AppendIds(line, sizeof(line), used, ":", reply.object_ids, reply.object_count);
+    }
+    used += static_cast<size_t>(util::SNPrintf(line + used, sizeof(line) - used, ", данных %lld байт", static_cast<long long>(reply.data_bytes)));
+    used = std::min(used, sizeof(line) - 1);
+    if (reply.copy_handles > 0 || reply.move_handles > 0) {
+        used += static_cast<size_t>(util::SNPrintf(line + used, sizeof(line) - used, ", дескрипторы %u и %u",
+                                                    static_cast<unsigned>(reply.copy_handles), static_cast<unsigned>(reply.move_handles)));
+        used = std::min(used, sizeof(line) - 1);
+    }
+
+    if (std::strcmp(line, g_last_exchange) == 0) {
+        g_exchange_repeat++;
         return;
     }
 
-    void *tls = reinterpret_cast<void *>(ams::sf::hipc::GetMessageBufferOnTls());
-    const ::HipcResponse response = ::hipcParseResponse(tls);
-    const u32 words               = response.num_data_words;
+    ForgetExchangeRepeat();
+    runx::LogLine("%s", line);
+    std::memcpy(g_last_exchange, line, std::min(used + 1, sizeof(g_last_exchange)));
+}
 
-    /* Поля ответа читаются только внутри буфера потока. */
-    const uintptr_t start = reinterpret_cast<uintptr_t>(::cmifGetAlignedDataStart(response.data_words, tls));
-    const uintptr_t end   = reinterpret_cast<uintptr_t>(tls) + ams::sf::hipc::TlsMessageBufferSize;
-    const u32 available   = static_cast<u32>((end - start) / sizeof(u32));
-    if (words < 4 || words > available) {
-        return;
+/* Закрывает серию одинаковых обменов: счётчик пишется в журнал, если серия была. */
+void ForgetExchangeRepeat() {
+    if (g_exchange_repeat > 0) {
+        runx::LogLine("Служба appletAE: предыдущий обмен повторён ещё %u раз", static_cast<unsigned>(g_exchange_repeat));
     }
-
-    const auto *out_header = reinterpret_cast<const ::CmifOutHeader *>(start);
-    const auto *domain_header = reinterpret_cast<const ::CmifDomainOutHeader *>(start);
-    const bool is_domain = out_header->magic != CMIF_OUT_HEADER_MAGIC;
-    if (is_domain) {
-        if (words < 8) {
-            return;
-        }
-        out_header = reinterpret_cast<const ::CmifOutHeader *>(start + sizeof(::CmifDomainOutHeader));
-        if (out_header->magic != CMIF_OUT_HEADER_MAGIC) {
-            return;
-        }
-    }
-
-    const Result result(out_header->result);
-    const u32 objects = is_domain ? domain_header->num_out_objects : response.num_move_handles;
-    const u32 ids_count = std::min<u32>(objects, 8);
-    if (is_domain && 8 + 4 * ids_count > words) {
-        return;
-    }
-
-    char ids_text[128];
-    ids_text[0] = '\0';
-    if (is_domain && ids_count > 0) {
-        const auto *ids = reinterpret_cast<const u32 *>(out_header + 1);
-        size_t used = util::Strlcpy(ids_text, ", номера ", sizeof(ids_text));
-        for (u32 i = 0; i < ids_count && used + 12 < sizeof(ids_text); i++) {
-            u32 id;
-            std::memcpy(std::addressof(id), ids + i, sizeof(id));
-            used += static_cast<size_t>(util::SNPrintf(ids_text + used, sizeof(ids_text) - used, "%s%u", i == 0 ? "" : ", ", static_cast<unsigned>(id)));
-        }
-    }
-
-    const s64 data_bytes = static_cast<s64>(words) * 4
-                         - static_cast<s64>(is_domain ? sizeof(::CmifDomainOutHeader) : 0)
-                         - static_cast<s64>(sizeof(::CmifOutHeader)) - static_cast<s64>(ids_count) * 4;
-
-    runx::LogLine("Ответ службы appletAE клиенту: результат %u-%u, объектов %u%s, данных %lld байт, дескрипторов копии %u и перемещения %u",
-                  static_cast<unsigned>(result.GetModule()), static_cast<unsigned>(result.GetDescription()),
-                  static_cast<unsigned>(objects), ids_text, static_cast<long long>(data_bytes),
-                  static_cast<unsigned>(response.num_copy_handles), static_cast<unsigned>(response.num_move_handles));
+    g_exchange_repeat  = 0;
+    g_last_exchange[0] = '\0';
 }
 
 ServerManager g_server_manager_for_user;
