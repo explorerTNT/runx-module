@@ -397,19 +397,20 @@ namespace {
 
         char address[runx::web_arg::AddressTextMax];
         char parameters[runx::web_arg::QueryDescriptionMax];
-        char parameter_note[runx::web_arg::QueryDescriptionMax + 96];
+        char query_note[runx::web_arg::QueryDescriptionMax + 96];
+        const char *query_text = "нет";
         const runx::web_arg::Entry *entry = runx::web_arg::FindUrlEntry(block);
         runx::web_arg::CopyAddressHead(entry != nullptr ? data + entry->offset : nullptr, entry != nullptr ? entry->size : 0, address, sizeof(address));
         /* Имена параметров и длины значений: по ним видно, какими параметрами консоль запрашивает вход.
            Сами значения (идентификаторы запроса консоли) остаются за пределами журнала. */
         const size_t parameter_count = runx::web_arg::DescribeQueryParameters(entry != nullptr ? data + entry->offset : nullptr,
                                                                               entry != nullptr ? entry->size : 0, parameters, sizeof(parameters));
-        ams::runx::LogLine("Процесс %016lx, строка запроса адреса страницы: %s",
-                           pid,
-                           parameters[0] != '\0'
-                               ? (util::SNPrintf(parameter_note, sizeof(parameter_note), "параметров %u (имена и длины значений, значения не записываются): %s",
-                                                 static_cast<unsigned>(parameter_count), parameters), parameter_note)
-                               : "нет");
+        if (parameters[0] != '\0') {
+            util::SNPrintf(query_note, sizeof(query_note), "параметров %u (имена и длины значений, значения не записываются): %s",
+                           static_cast<unsigned>(parameter_count), parameters);
+            query_text = query_note;
+        }
+        ams::runx::LogLine("Процесс %016lx, строка запроса адреса страницы: %s", pid, query_text);
         const auto old_length = static_cast<unsigned>(report.old_length);
         const auto capacity = static_cast<unsigned>(report.capacity);
 
