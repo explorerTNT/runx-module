@@ -34,6 +34,7 @@
 
 #define AMS_INTERFACE_ISTORAGEACCESSOR_INFO(C, H) \
     AMS_SF_METHOD_INFO(C, H, 0, Result, GetSize, (ams::sf::Out<s64> out), (out)) \
+    AMS_SF_METHOD_INFO(C, H, 1, Result, Close, (), ()) \
     AMS_SF_METHOD_INFO(C, H, 10, Result, Write, (s64 offset, const ams::sf::InAutoSelectBuffer &buffer), (offset, buffer)) \
     AMS_SF_METHOD_INFO(C, H, 11, Result, Read, (s64 offset, const ams::sf::OutAutoSelectBuffer &buffer), (offset, buffer))
 
@@ -52,6 +53,7 @@ AMS_SF_DEFINE_MITM_INTERFACE(ams::runx::applet::sf, IStorage, AMS_INTERFACE_ISTO
 AMS_SF_DEFINE_MITM_INTERFACE(ams::runx::applet::sf, ILibraryAppletSelfAccessor, AMS_INTERFACE_ILIBRARYAPPLETSELFACCESSOR_INFO, 0x5258A003)
 
 #define AMS_INTERFACE_ILIBRARYAPPLETPROXY_INFO(C, H) \
+    AMS_SF_METHOD_INFO(C, H, 10, Result, CreateStorage, (s64 size, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out), (size, out)) \
     AMS_SF_METHOD_INFO(C, H, 20, Result, OpenLibraryAppletSelfAccessor, (ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletSelfAccessor>> out), (out))
 
 AMS_SF_DEFINE_MITM_INTERFACE(ams::runx::applet::sf, ILibraryAppletProxy, AMS_INTERFACE_ILIBRARYAPPLETPROXY_INFO, 0x5258A002)
@@ -67,13 +69,14 @@ AMS_SF_DEFINE_MITM_INTERFACE(ams::runx::applet::sf, IAppletProxiesService, AMS_I
 namespace ams::runx::applet::sf::impl {
 
     /* Откуда получен блок данных: строка нужна только для журнала. */
-    enum class StorageOrigin : u8 { InData, Interactive, Extra };
+    enum class StorageOrigin : u8 { InData, Interactive, Extra, AppletOut };
 
     constexpr inline const char *StorageOriginName(StorageOrigin origin) {
         switch (origin) {
             case StorageOrigin::InData:      return "входной";
             case StorageOrigin::Interactive: return "интерактивный";
             case StorageOrigin::Extra:       return "дополнительный";
+            case StorageOrigin::AppletOut:   return "ответный";
             AMS_UNREACHABLE_DEFAULT_CASE();
         }
     }
@@ -159,12 +162,16 @@ namespace ams::runx::applet::sf::impl {
             std::unique_ptr<u8[]> m_snapshot;
             size_t m_snapshot_size;
             ::Service m_object;
+            bool m_reply_converted;
         public:
             StorageAccessorImpl(const std::shared_ptr<::Service> &session, const sm::MitmProcessInfo &c, StorageOrigin origin, ::Service object)
-                : m_session(session), m_client_info(c), m_origin(origin), m_snapshot(), m_snapshot_size(0), m_object(object) { /* ... */ }
-            ~StorageAccessorImpl() { serviceClose(std::addressof(m_object)); }
+                : m_session(session), m_client_info(c), m_origin(origin), m_snapshot(), m_snapshot_size(0), m_object(object), m_reply_converted(false) { /* ... */ }
+            /* Ответный блок системного режима превращается в структуру при закрытии доступа, а если доступ
+               не закрывали командой, то при разрушении обёртки: пока объект настоящей службы ещё открыт. */
+            ~StorageAccessorImpl();
 
             Result GetSize(ams::sf::Out<s64> out);
+            Result Close();
             Result Write(s64 offset, const ams::sf::InAutoSelectBuffer &buffer);
             Result Read(s64 offset, const ams::sf::OutAutoSelectBuffer &buffer);
     };
@@ -217,6 +224,7 @@ namespace ams::runx::applet::sf::impl {
                 : m_session(session), m_client_info(c), m_object(object) { /* ... */ }
             ~LibraryAppletProxyImpl() { serviceClose(std::addressof(m_object)); }
 
+            Result CreateStorage(s64 size, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out);
             Result OpenLibraryAppletSelfAccessor(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletSelfAccessor>> out);
     };
 

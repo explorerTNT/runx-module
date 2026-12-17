@@ -139,6 +139,92 @@ namespace {
         return runx::web_arg::PageDecision{false, runx::web_arg::PageRule::Host, runx::web_arg::PageTail::None, nullptr};
     }
 
+    /* true, когда данные запуска текущего апплета переведены в системный режим: тогда апплет отвечает
+       списком записей, а вызывающему нужна структура вида «вход в аккаунт». Сбрасывается на каждом
+       новом запуске апплета. */
+    bool g_reply_needs_conversion = false;
+
+    bool IsHttpsTemplate(const char *template_text) {
+        return template_text != nullptr && std::strncmp(template_text, "https://", 8) == 0;
+    }
+
+    /* Адрес страницы переведён на HTTPS-шаблон с чужим именем: собственный список апплета такое имя
+       не пускает, поэтому данные запуска принимают вид официального системного запуска с флагом новостей
+       (открытое описание, libnx webNewsCreate): вид апплета «общая страница», домен входного адреса
+       разрешается автоматически. Ответ такого апплета список записей; он превращается в структуру, когда
+       апплет закрывает доступ к своему блоку ответа. */
+    void SwitchToSystemWebMode(u64 program_id, uint8_t *data, size_t size, uint32_t kind_before) {
+        const auto pid = static_cast<unsigned long>(program_id);
+        struct Flag {
+            uint16_t type;
+            const char *name;
+        };
+        constexpr Flag flags[] = {
+            {runx::web_arg::UidIsNoneEntryType, "признак отсутствия учётной записи"},
+            {runx::web_arg::NewsFlagEntryType, "флаг новостей"},
+            {runx::web_arg::EcClientCertEntryType, "сертификат клиента магазина"},
+            {runx::web_arg::ShopJumpEntryType, "переход в магазин"},
+        };
+
+        runx::web_arg::SetAppletKind(data, size, runx::web_arg::AppletKindWeb);
+        ams::runx::LogLine("Процесс %016lx, адрес страницы открыт по HTTPS на чужом имени: данные запуска переведены в системный режим. Вид апплета %u заменён на %u, домен страницы разрешается автоматически",
+                           pid, static_cast<unsigned>(kind_before), static_cast<unsigned>(runx::web_arg::AppletKindWeb));
+
+        /* Список записей меняется, поэтому перед каждой записью блок разбирается заново. */
+        for (const Flag &flag : flags) {
+            const runx::web_arg::Block current = runx::web_arg::Parse(data, size);
+            const runx::web_arg::ByteEntryReport report = runx::web_arg::SetOrAppendByteEntry(data, size, current, flag.type, 1);
+            const char *what = report.status == runx::web_arg::ByteEntryStatus::Updated ? "изменена"
+                             : report.status == runx::web_arg::ByteEntryStatus::Appended ? "добавлена"
+                             : "не поставлена (нет места), данные ушли бы апплету прежними";
+            ams::runx::LogLine("Процесс %016lx, запись 0x%x (%s): %s, записей %u",
+                               pid, static_cast<unsigned>(flag.type), flag.name, what, static_cast<unsigned>(report.count));
+        }
+
+        g_reply_needs_conversion = true;
+        ams::runx::LogLine("Процесс %016lx: ответ апплета будет преобразован из списка записей в структуру вида «вход в аккаунт»", pid);
+    }
+
+    /* Читает ответ апплета через доступ к его блоку, превращает список записей в структуру и записывает
+       её обратно. Возвращает true, если ответ изменён. Содержимое адреса возврата в журнал не пишется:
+       в нём код авторизации. */
+    bool ConvertReplyByAccess(u64 program_id, ::Service &accessor) {
+        const auto pid = static_cast<unsigned long>(program_id);
+
+        s64 size = 0;
+        Result result = runxStorageGetSize_sfMitm(std::addressof(accessor), std::addressof(size));
+        if (R_FAILED(result) || size <= 0 || static_cast<u64>(size) > 2 * runx::web_arg::CommonReplySize) {
+            return false;
+        }
+
+        const size_t length = static_cast<size_t>(size);
+        std::unique_ptr<u8[]> reply = std::make_unique<u8[]>(length);
+        std::unique_ptr<u8[]> common = std::make_unique<u8[]>(length);
+        result = runxStorageRead_sfMitm(std::addressof(accessor), 0, reply.get(), length);
+        if (R_FAILED(result)) {
+            ams::runx::LogLine("Процесс %016lx: не прочитался блок ответа апплета, ошибка %u-%u. Ответ оставлен прежним",
+                               pid, static_cast<unsigned>(result.GetModule()), static_cast<unsigned>(result.GetDescription()));
+            return false;
+        }
+
+        runx::web_arg::TlvReply parsed{};
+        if (!runx::web_arg::ParseTlvReply(reply.get(), length, std::addressof(parsed))) {
+            return false;
+        }
+
+        runx::web_arg::BuildCommonReply(common.get(), length, parsed.exit_reason, parsed.has_url ? reply.get() + parsed.url_offset : nullptr, parsed.url_size);
+        result = runxStorageWrite_sfMitm(std::addressof(accessor), 0, common.get(), length);
+        if (R_FAILED(result)) {
+            ams::runx::LogLine("Процесс %016lx: не записался преобразованный ответ апплета, ошибка %u-%u. Ответ оставлен прежним",
+                               pid, static_cast<unsigned>(result.GetModule()), static_cast<unsigned>(result.GetDescription()));
+            return false;
+        }
+
+        ams::runx::LogLine("Процесс %016lx: ответ апплета преобразован из списка записей в структуру: причина выхода %u, адрес возврата %s",
+                           pid, static_cast<unsigned>(parsed.exit_reason), parsed.has_url ? "передан" : "отсутствует");
+        return true;
+    }
+
     /* Меняет адрес страницы по правилам из hosts.txt и пишет итог: адреса без параметров запроса. */
     void RewritePageAddress(u64 program_id, uint8_t *data, size_t size, const runx::web_arg::Block &block) {
         const auto pid = static_cast<unsigned long>(program_id);
@@ -159,6 +245,9 @@ namespace {
 
         switch (report.status) {
             case runx::web_arg::ReplaceStatus::Replaced:
+                if (decision.replace && decision.rule == runx::web_arg::PageRule::Template && IsHttpsTemplate(decision.replacement)) {
+                    SwitchToSystemWebMode(program_id, data, size, block.kind);
+                }
                 ams::runx::LogLine("Процесс %016lx, адрес страницы заменён по правилу из hosts.txt (%s). Адрес без параметров запроса: %s. Адрес был %u знаков, стал %u, запись %u знаков, запас %u",
                                    pid, rule_name, address, old_length, static_cast<unsigned>(report.new_length), capacity,
                                    static_cast<unsigned>(capacity > report.new_length + 1 ? capacity - report.new_length - 1 : 0));
@@ -180,6 +269,17 @@ namespace {
         }
     }
 
+}
+
+StorageAccessorImpl::~StorageAccessorImpl() {
+    /* Доступ не закрывали командой (апплет просто освободил объект): ответ меняется здесь,
+       пока объект настоящей службы ещё открыт. */
+    if (m_origin == StorageOrigin::AppletOut && !m_reply_converted && g_reply_needs_conversion) {
+        if (ConvertReplyByAccess(m_client_info.program_id.value, m_object)) {
+            ams::runx::LogLine("Процесс %016lx: ответ апплета преобразован при освобождении доступа к блоку", static_cast<unsigned long>(m_client_info.program_id.value));
+        }
+    }
+    serviceClose(std::addressof(m_object));
 }
 
 /* Пишет в журнал структуру блока данных апплета и возвращает разбор. Адреса записываются без параметров
@@ -259,6 +359,22 @@ Result StorageAccessorImpl::GetSize(ams::sf::Out<s64> out) {
     R_SUCCEED();
 }
 
+Result StorageAccessorImpl::Close() {
+    RUNX_TRACE("доступ к блоку", "Close");
+
+    /* Системный режим: апплет записал ответ списком записей и закрывает доступ. Ответ превращается
+       в структуру, пока доступ открыт, то есть до того, как апплет передаст блок вызывающему. */
+    if (m_origin == StorageOrigin::AppletOut && g_reply_needs_conversion && !m_reply_converted) {
+        m_reply_converted = ConvertReplyByAccess(m_client_info.program_id.value, m_object);
+        if (!m_reply_converted) {
+            ams::runx::LogLine("Процесс %016lx: ответ апплета в закрываемом блоке не похож на список записей, оставлен прежним",
+                               static_cast<unsigned long>(m_client_info.program_id.value));
+        }
+    }
+
+    R_RETURN(runxAccessorClose_sfMitm(std::addressof(m_object)));
+}
+
 Result StorageAccessorImpl::Write(s64 offset, const ams::sf::InAutoSelectBuffer &buffer) {
     RUNX_TRACE("доступ к блоку", "Write");
 
@@ -277,6 +393,12 @@ Result StorageAccessorImpl::Read(s64 offset, const ams::sf::OutAutoSelectBuffer 
        заполнять. В обоих случаях запрос передаётся настоящей службе без обработки. */
     if (buffer.GetPointer() == nullptr || buffer.GetSize() == 0) {
         R_RETURN(sm::mitm::ResultShouldForwardToSession());
+    }
+
+    /* Ответный блок (создан самим апплетом) не разбирается и не меняется: чтение идёт настоящей службе. */
+    if (m_origin == StorageOrigin::AppletOut) {
+        R_TRY(ShimResult(m_client_info.program_id.value, "Read", runxStorageRead_sfMitm(std::addressof(m_object), offset, buffer.GetPointer(), buffer.GetSize())));
+        R_SUCCEED();
     }
 
     /* Чтение из копии. Выход за её границы передаётся настоящей службе: она вернёт свой отказ. */
@@ -454,6 +576,16 @@ Result ForwardCurrentRequest(u64 program_id, const char *object_name, const char
     R_RETURN(result);
 }
 
+Result LibraryAppletProxyImpl::CreateStorage(s64 size, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out) {
+    AMS_UNUSED(size);
+    RUNX_TRACE("прокси апплета", "CreateStorage");
+
+    /* Блок, который апплет создаёт для своего ответа: он оборачивается, чтобы при закрытии доступа
+       к нему ответ списком записей превратился в структуру. */
+    R_RETURN((ForwardAndWrapObject<IStorage, StorageImpl>(out, m_client_info.program_id.value, "прокси апплета", "CreateStorage",
+                                                          m_session, std::addressof(m_object), m_client_info, StorageOrigin::AppletOut)));
+}
+
 Result AppletProxiesServiceImpl::OpenLibraryAppletProxy(const ams::sf::ClientProcessId &client_pid, ams::sf::CopyHandle &&process_handle, const ams::sf::InBuffer &attribute, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletProxy>> out) {
     AMS_UNUSED(client_pid, process_handle, attribute);
     RUNX_TRACE("служба appletAE", "OpenLibraryAppletProxy");
@@ -467,6 +599,9 @@ Result AppletProxiesServiceImpl::OpenLibraryAppletProxy(const ams::sf::ClientPro
 
     ::Service proxy;
     R_TRY(ReadForwardedObjectResponse(std::addressof(proxy), m_forward_service.get()));
+
+    /* Новый запуск апплета: ответ его предыдущего запуска больше не ждёт преобразования. */
+    g_reply_needs_conversion = false;
 
     ams::runx::LogLine("Процесс %016lx: открыт прокси библиотечного апплета, номер объекта у настоящей службы %u, данные запуска разбираются для журнала",
                        pid, static_cast<unsigned>(::serviceGetObjectId(std::addressof(proxy))));

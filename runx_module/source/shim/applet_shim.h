@@ -29,6 +29,9 @@ extern "C" {
    служба объявляет нулевой размер буфера типа «указатель», поэтому libnx выбирает отображаемый буфер и
    пишет в поле размера ноль. Простой отображаемый буфер без поля размера служба не принимает: в сборке 0.2.7
    первое чтение блока закончилось отказом, и браузер упал. */
+/* Закрытие доступа к блоку (команда 1): модулю нужно закрыть доступ, который он держит открытым. */
+Result runxAccessorClose_sfMitm(Service *s);
+
 Result runxStorageGetSize_sfMitm(Service *s, s64 *size);
 Result runxStorageWrite_sfMitm(Service *s, s64 offset, const void *buffer, size_t size);
 Result runxStorageRead_sfMitm(Service *s, s64 offset, void *buffer, size_t size);

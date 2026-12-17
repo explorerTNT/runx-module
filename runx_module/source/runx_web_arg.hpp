@@ -593,6 +593,166 @@ inline size_t CopyAddressHead(const uint8_t *text, size_t capacity, char *out, s
     return length;
 }
 
+/* Вид апплета «общая страница» и записи, которые ставит официальный системный запуск с флагом новостей
+   (открытое описание, libnx webNewsCreate): в этом режиме домен входного адреса разрешается автоматически. */
+constexpr uint32_t AppletKindWeb = 5;
+constexpr uint16_t NewsFlagEntryType      = 0xB;
+constexpr uint16_t UidIsNoneEntryType     = 0xD;
+constexpr uint16_t EcClientCertEntryType  = 0x11;
+constexpr uint16_t ShopJumpEntryType      = 0x22;
+
+/* Записывает вид апплета в заголовок блока. */
+inline bool SetAppletKind(uint8_t *data, size_t size, uint32_t kind) {
+    if (data == nullptr || size < HeaderSize) {
+        return false;
+    }
+    for (size_t index = 0; index < 4; index++) {
+        data[4 + index] = static_cast<uint8_t>((kind >> (8 * index)) & 0xFF);
+    }
+    return true;
+}
+
+/* Конец списка записей: смещение сразу за данными последней разобранной записи. */
+inline size_t EntriesEnd(const Block &block) {
+    size_t position = HeaderSize;
+    for (size_t index = 0; index < block.entry_count; index++) {
+        position = block.entries[index].offset + block.entries[index].size;
+    }
+    return position;
+}
+
+enum class ByteEntryStatus : uint8_t {
+    NotStorage, /* Блок не разобран как хранилище аргументов. */
+    NoRoom,     /* Существующая запись пуста или в блоке нет места для новой. */
+    Updated,    /* Значение записано в существующую запись. */
+    Appended,   /* Запись добавлена в конец списка, число записей в заголовке увеличено. */
+};
+
+struct ByteEntryReport {
+    ByteEntryStatus status;
+    size_t count; /* Число записей после изменения. */
+};
+
+/* Ставит значение записи из одного байта: меняет существующую запись или добавляет новую в конец списка. */
+inline ByteEntryReport SetOrAppendByteEntry(uint8_t *data, size_t size, const Block &block, uint16_t type, uint8_t value) {
+    ByteEntryReport report{ByteEntryStatus::NotStorage, 0};
+    if (data == nullptr || block.layout != Layout::Ok || size < HeaderSize) {
+        return report;
+    }
+
+    report.count = block.entry_count;
+    for (size_t index = 0; index < block.entry_count; index++) {
+        const Entry &entry = block.entries[index];
+        if (entry.type == type) {
+            if (entry.size == 0 || entry.offset >= size) {
+                report.status = ByteEntryStatus::NoRoom;
+                return report;
+            }
+            data[entry.offset] = value;
+            report.status = ByteEntryStatus::Updated;
+            return report;
+        }
+    }
+
+    const size_t used = EntriesEnd(block);
+    if (block.entry_count != block.declared_count || block.declared_count >= 0xFFFF || used > size || size - used < EntryHeaderSize + 1) {
+        report.status = ByteEntryStatus::NoRoom;
+        return report;
+    }
+
+    data[used] = static_cast<uint8_t>(type & 0xFF);
+    data[used + 1] = static_cast<uint8_t>(type >> 8);
+    data[used + 2] = 1;
+    data[used + 3] = 0;
+    for (size_t index = 4; index < EntryHeaderSize; index++) {
+        data[used + index] = 0;
+    }
+    data[used + EntryHeaderSize] = value;
+
+    const uint16_t count = static_cast<uint16_t>(block.declared_count + 1);
+    data[0] = static_cast<uint8_t>(count & 0xFF);
+    data[1] = static_cast<uint8_t>(count >> 8);
+
+    report.count = count;
+    report.status = ByteEntryStatus::Appended;
+    return report;
+}
+
+/* Ответ апплета в виде структуры, которого ждёт вызывающий процесс вида «вход в аккаунт». */
+constexpr size_t CommonReplyUrlOffset = 8;
+constexpr size_t CommonReplyUrlSize   = 0x1000;
+constexpr size_t CommonReplySize      = 0x1010;
+
+/* Записи ответа апплета в виде списка (вид «общая страница» с версии 8.0.0). */
+constexpr uint16_t ExitReasonEntryType = 0x1;
+constexpr uint16_t LastUrlEntryType    = 0x2;
+
+struct TlvReply {
+    uint32_t exit_reason;
+    size_t url_offset; /* Смещение текста последнего адреса от начала ответа. */
+    size_t url_size;   /* Число байт записи с адресом (адрес заканчивается нулём в их пределах). */
+    bool has_url;
+};
+
+/* Разбирает ответ апплета в виде списка записей: причина выхода (запись 0x1) и последний адрес (запись 0x2). */
+inline bool ParseTlvReply(const uint8_t *data, size_t size, TlvReply *out) {
+    if (data == nullptr || out == nullptr) {
+        return false;
+    }
+    *out = TlvReply{0, 0, 0, false};
+
+    const Block block = Parse(data, size);
+    if (block.layout != Layout::Ok || block.entry_count != block.declared_count) {
+        return false;
+    }
+
+    bool has_reason = false;
+    for (size_t index = 0; index < block.entry_count; index++) {
+        const Entry &entry = block.entries[index];
+        if (entry.type == ExitReasonEntryType && entry.size >= 4) {
+            out->exit_reason = Read32(data + entry.offset);
+            has_reason = true;
+        } else if (entry.type == LastUrlEntryType && entry.size > 0) {
+            out->url_offset = entry.offset;
+            out->url_size = entry.size;
+            out->has_url = true;
+        }
+    }
+    return has_reason;
+}
+
+/* Собирает структуру ответа: причина выхода, заполнение, последний адрес размером 0x1000, его длина с нулём.
+   Адрес обрезается, если не помещается. Возвращает число записанных байт (весь размер out_size):
+   остаток заполняется нулями. */
+inline size_t BuildCommonReply(uint8_t *out, size_t out_size, uint32_t exit_reason, const uint8_t *url, size_t url_size) {
+    if (out == nullptr || out_size == 0) {
+        return 0;
+    }
+    for (size_t index = 0; index < out_size; index++) {
+        out[index] = 0;
+    }
+
+    for (size_t index = 0; index < 4 && index < out_size; index++) {
+        out[index] = static_cast<uint8_t>((exit_reason >> (8 * index)) & 0xFF);
+    }
+
+    size_t length = 0;
+    if (url != nullptr) {
+        while (length < url_size && length + 1 < CommonReplyUrlSize && url[length] != 0) {
+            out[CommonReplyUrlOffset + length] = url[length];
+            length++;
+        }
+    }
+    if (out_size >= CommonReplySize) {
+        /* Длина адреса с завершающим нулём. */
+        const uint64_t total = static_cast<uint64_t>(length) + 1;
+        for (size_t index = 0; index < 8; index++) {
+            out[CommonReplyUrlOffset + CommonReplyUrlSize + index] = static_cast<uint8_t>((total >> (8 * index)) & 0xFF);
+        }
+    }
+    return out_size;
+}
+
 /* Текстовый фрагмент блока: для карты блока, который не разбирается как хранилище аргументов. */
 struct TextRun {
     size_t offset;   /* Смещение от начала блока. */

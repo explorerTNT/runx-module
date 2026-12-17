@@ -279,6 +279,65 @@ static void TestPageTemplate() {
     check(CopyAddressHead(nullptr, 8, head, sizeof(head)) == 0 && head[0] == '\0', "нет адреса");
 }
 
+/* Ответ апплета списком записей превращается в структуру, запросы блока переводятся в системный режим. */
+static void TestReplyAndSystemMode() {
+    const char *callback = "nintendo://account.nx.sys?code=abc&state=s";
+    std::vector<uint8_t> reply;
+    put16(reply, 2); put16(reply, 0); put32(reply, AppletKindWeb);
+    put16(reply, ExitReasonEntryType); put16(reply, 4); put32(reply, 0); put32(reply, 3);
+    put16(reply, LastUrlEntryType); put16(reply, static_cast<uint16_t>(std::strlen(callback) + 1)); put32(reply, 0);
+    for (const char *p = callback; *p; p++) reply.push_back(static_cast<uint8_t>(*p));
+    reply.push_back(0);
+    reply.resize(0x2000);
+
+    TlvReply parsed{};
+    check(ParseTlvReply(reply.data(), reply.size(), &parsed) && parsed.exit_reason == 3 && parsed.has_url
+          && std::strcmp(reinterpret_cast<const char *>(reply.data() + parsed.url_offset), callback) == 0, "ответ списком записей разобран");
+
+    std::vector<uint8_t> common(0x2000, 0xAB);
+    const size_t written = BuildCommonReply(common.data(), common.size(), parsed.exit_reason, reply.data() + parsed.url_offset, parsed.url_size);
+    bool zeros = true;
+    for (size_t index = CommonReplySize; index < common.size(); index++) {
+        zeros = zeros && common[index] == 0;
+    }
+    check(written == common.size() && Read32(common.data()) == 3 && Read32(common.data() + 4) == 0
+          && std::strcmp(reinterpret_cast<const char *>(common.data() + CommonReplyUrlOffset), callback) == 0
+          && Read32(common.data() + CommonReplyUrlOffset + CommonReplyUrlSize) == std::strlen(callback) + 1
+          && Read32(common.data() + CommonReplyUrlOffset + CommonReplyUrlSize + 4) == 0 && zeros, "структура ответа собрана, остаток нули");
+
+    std::string long_url(CommonReplyUrlSize + 100, 'x');
+    BuildCommonReply(common.data(), common.size(), 1, reinterpret_cast<const uint8_t *>(long_url.c_str()), long_url.size());
+    check(Read32(common.data() + CommonReplyUrlOffset + CommonReplyUrlSize) == CommonReplyUrlSize
+          && common[CommonReplyUrlOffset + CommonReplyUrlSize - 1] == 0 && common[CommonReplyUrlOffset + CommonReplyUrlSize - 2] == 'x', "длинный адрес обрезается");
+
+    std::vector<uint8_t> plain(CommonReplySize, 0);
+    check(!ParseTlvReply(plain.data(), plain.size(), &parsed) && !ParseTlvReply(nullptr, 8, &parsed), "не список записей: ответ оставлен прежним");
+    TlvReply empty{};
+    std::vector<uint8_t> no_url;
+    put16(no_url, 1); put16(no_url, 0); put32(no_url, AppletKindWeb);
+    put16(no_url, ExitReasonEntryType); put16(no_url, 4); put32(no_url, 0); put32(no_url, 1);
+    no_url.resize(0x2000);
+    check(ParseTlvReply(no_url.data(), no_url.size(), &empty) && empty.exit_reason == 1 && !empty.has_url
+          && BuildCommonReply(common.data(), common.size(), empty.exit_reason, nullptr, 0) == common.size()
+          && Read32(common.data() + CommonReplyUrlOffset + CommonReplyUrlSize) == 1, "ответ без адреса: пустой адрес длиной 1");
+
+    /* Записи системного режима: существующая меняется, недостающие добавляются в конец списка. */
+    std::vector<uint8_t> b = MakeStorage("https://accounts.nintendo.com/a?b=c", 96);
+    std::vector<uint8_t> larger(8192, 0);
+    std::memcpy(larger.data(), b.data(), b.size());
+    const Block block = Parse(larger.data(), larger.size());
+    check(SetAppletKind(larger.data(), larger.size(), AppletKindWeb) && Parse(larger.data(), larger.size()).kind == AppletKindWeb, "вид апплета изменён");
+    ByteEntryReport entry = SetOrAppendByteEntry(larger.data(), larger.size(), block, 0x1A, 1);
+    check(entry.status == ByteEntryStatus::Updated && entry.count == 2 && larger[block.entries[0].offset] == 1, "существующая запись изменена");
+    entry = SetOrAppendByteEntry(larger.data(), larger.size(), block, NewsFlagEntryType, 1);
+    check(entry.status == ByteEntryStatus::Appended && entry.count == 3, "запись флага новостей добавлена");
+    const Block after = Parse(larger.data(), larger.size());
+    check(after.layout == Layout::Ok && after.entry_count == 3 && after.entries[2].type == NewsFlagEntryType && after.entries[2].size == 1
+          && larger[after.entries[2].offset] == 1, "новая запись читается разборщиком");
+    check(SetOrAppendByteEntry(larger.data(), b.size() + EntryHeaderSize, block, ShopJumpEntryType, 1).status == ByteEntryStatus::NoRoom
+          && SetOrAppendByteEntry(nullptr, 8, block, ShopJumpEntryType, 1).status == ByteEntryStatus::NotStorage, "без места и без блока запись не ставится");
+}
+
 int main() {
     /* Синтетический блок: вид апплета 2 (вход в аккаунт), адрес с параметрами и запись с бинарными данными. */
     const char *url = "https://example.test/connect/1.0.0/authorize?client_id=secret&state=once";
@@ -319,6 +378,9 @@ int main() {
 
     /* Адрес страницы по шаблону правила. */
     TestPageTemplate();
+
+    /* Ответ апплета и системный режим. */
+    TestReplyAndSystemMode();
 
     std::printf(failures == 0 ? "все проверки пройдены\n" : "ошибок: %d\n", failures);
     return failures == 0 ? 0 : 1;

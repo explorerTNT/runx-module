@@ -16,6 +16,11 @@
 #include "applet_shim.h"
 #include <stratosphere/sf/sf_mitm_dispatch.h>
 
+/* Закрытие доступа к блоку: команда 1 без аргументов. */
+Result runxAccessorClose_sfMitm(Service *s) {
+    return serviceMitmDispatch(s, 1);
+}
+
 Result runxStorageGetSize_sfMitm(Service *s, s64 *size) {
     return serviceMitmDispatchOut(s, 0, *size);
 }
