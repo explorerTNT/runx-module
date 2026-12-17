@@ -487,8 +487,13 @@ Result LibraryAppletSelfAccessorImpl::PopStorage(ams::sf::Out<ams::sf::SharedPoi
 Result LibraryAppletProxyImpl::OpenLibraryAppletSelfAccessor(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletSelfAccessor>> out) {
     RUNX_TRACE("прокси апплета", "OpenLibraryAppletSelfAccessor");
 
-    R_RETURN((ForwardAndWrapObject<ILibraryAppletSelfAccessor, LibraryAppletSelfAccessorImpl>(out, m_client_info.program_id.value, "прокси апплета", "OpenLibraryAppletSelfAccessor",
-                                                                                              m_session, std::addressof(m_object), m_client_info)));
+    const Result result = ForwardAndWrapObject<ILibraryAppletSelfAccessor, LibraryAppletSelfAccessorImpl>(out, m_client_info.program_id.value, "прокси апплета", "OpenLibraryAppletSelfAccessor",
+                                                                                                          m_session, std::addressof(m_object), m_client_info);
+    if (R_SUCCEEDED(result)) {
+        ams::runx::LogLine("Процесс %016lx: открыт собственный доступ апплета, объект обёрнут",
+                           static_cast<unsigned long>(m_client_info.program_id.value));
+    }
+    R_RETURN(result);
 }
 
 Result ReadForwardedObjectResponse(::Service *out_object, ::Service *parent) {
@@ -510,6 +515,9 @@ Result ReadForwardedObjectResponse(::Service *out_object, ::Service *parent) {
 
     /* Отказ службы клиенту как есть: например, код «занята» клиент повторяет сам. */
     if (R_FAILED(out_header->result)) {
+        const Result service_result(out_header->result);
+        ams::runx::LogLine("Ответ настоящей службы appletAE с объектом содержит отказ %u-%u, он возвращён клиенту как есть",
+                           static_cast<unsigned>(service_result.GetModule()), static_cast<unsigned>(service_result.GetDescription()));
         R_RETURN(out_header->result);
     }
 
@@ -577,13 +585,17 @@ Result ForwardCurrentRequest(u64 program_id, const char *object_name, const char
 }
 
 Result LibraryAppletProxyImpl::CreateStorage(s64 size, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out) {
-    AMS_UNUSED(size);
     RUNX_TRACE("прокси апплета", "CreateStorage");
 
     /* Блок, который апплет создаёт для своего ответа: он оборачивается, чтобы при закрытии доступа
        к нему ответ списком записей превратился в структуру. */
-    R_RETURN((ForwardAndWrapObject<IStorage, StorageImpl>(out, m_client_info.program_id.value, "прокси апплета", "CreateStorage",
-                                                          m_session, std::addressof(m_object), m_client_info, StorageOrigin::AppletOut)));
+    const Result result = ForwardAndWrapObject<IStorage, StorageImpl>(out, m_client_info.program_id.value, "прокси апплета", "CreateStorage",
+                                                                       m_session, std::addressof(m_object), m_client_info, StorageOrigin::AppletOut);
+    if (R_SUCCEEDED(result)) {
+        ams::runx::LogLine("Процесс %016lx: апплет создал блок ответа размером %lld, объект обёрнут",
+                           static_cast<unsigned long>(m_client_info.program_id.value), static_cast<long long>(size));
+    }
+    R_RETURN(result);
 }
 
 Result AppletProxiesServiceImpl::OpenLibraryAppletProxy(const ams::sf::ClientProcessId &client_pid, ams::sf::CopyHandle &&process_handle, const ams::sf::InBuffer &attribute, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::ILibraryAppletProxy>> out) {

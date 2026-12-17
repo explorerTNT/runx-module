@@ -149,6 +149,11 @@ namespace ams::runx::sf::impl {
     ALWAYS_INLINE Result InvokeFittingVariant(::CmifOutHeader **out_header_ptr, ams::sf::cmif::ServiceDispatchContext &ctx, const ams::sf::cmif::PointerAndSize &in_raw_data) {
         using Runner = VariantRunner<std::tuple_element_t<Index, Variants>>;
 
+        /* Первая строка пути команды: защита начата, обработчик ещё не вызван. */
+        if (Index == 0 && ams::runx::IsCommandTraceEnabled()) {
+            ams::runx::LogLine("Защита команд: начата обработка команды %u объекта «%s»", static_cast<unsigned>(CommandId), NameTrait::Name);
+        }
+
         if (R_SUCCEEDED(Runner::Fits(ctx, in_raw_data))) {
             g_dispatch_context = std::addressof(ctx);
             const Result result = Runner::Run(out_header_ptr, ctx, in_raw_data);

@@ -609,6 +609,10 @@ void SetLogCommands(bool enabled) {
     g_log_commands.store(enabled, std::memory_order_relaxed);
 }
 
+bool IsCommandTraceEnabled() {
+    return g_log_commands.load(std::memory_order_relaxed);
+}
+
 void TraceCommand(u64 program_id, const char *object, const char *command) {
     /* Трассировка включается файлом log-commands.flag. Без него на пути запроса остаётся одна проверка флага. */
     if (!g_log_commands.load(std::memory_order_relaxed)) {
