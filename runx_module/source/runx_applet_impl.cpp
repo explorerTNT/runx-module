@@ -148,12 +148,17 @@ namespace {
         return template_text != nullptr && std::strncmp(template_text, "https://", 8) == 0;
     }
 
+    /* Системный режим и преобразование ответа выключены, пока вид запросов цепочки ответа не сверён
+       с настоящими: сборка наблюдательная. Вид апплета остаётся «вход в аккаунт», апплет отказывает адрес
+       на чужом имени до сети, как в сборке 0.2.11, и возвращает вызывающему обычную структуру. */
+    constexpr bool kSystemWebModeEnabled = false;
+
     /* Адрес страницы переведён на HTTPS-шаблон с чужим именем: собственный список апплета такое имя
        не пускает, поэтому данные запуска принимают вид официального системного запуска с флагом новостей
        (открытое описание, libnx webNewsCreate): вид апплета «общая страница», домен входного адреса
        разрешается автоматически. Ответ такого апплета список записей; он превращается в структуру, когда
        апплет закрывает доступ к своему блоку ответа. */
-    void SwitchToSystemWebMode(u64 program_id, uint8_t *data, size_t size, uint32_t kind_before) {
+    [[maybe_unused]] void SwitchToSystemWebMode(u64 program_id, uint8_t *data, size_t size, uint32_t kind_before) {
         const auto pid = static_cast<unsigned long>(program_id);
         struct Flag {
             uint16_t type;
@@ -246,7 +251,11 @@ namespace {
         switch (report.status) {
             case runx::web_arg::ReplaceStatus::Replaced:
                 if (decision.replace && decision.rule == runx::web_arg::PageRule::Template && IsHttpsTemplate(decision.replacement)) {
-                    SwitchToSystemWebMode(program_id, data, size, block.kind);
+                    if constexpr (kSystemWebModeEnabled) {
+                        SwitchToSystemWebMode(program_id, data, size, block.kind);
+                    } else {
+                        ams::runx::LogLine("Процесс %016lx: наблюдательная сборка, вид апплета не меняется, ответ апплета не преобразуется", pid);
+                    }
                 }
                 ams::runx::LogLine("Процесс %016lx, адрес страницы заменён по правилу из hosts.txt (%s). Адрес без параметров запроса: %s. Адрес был %u знаков, стал %u, запись %u знаков, запас %u",
                                    pid, rule_name, address, old_length, static_cast<unsigned>(report.new_length), capacity,
@@ -355,6 +364,10 @@ Result StorageAccessorImpl::GetSize(ams::sf::Out<s64> out) {
 
     s64 size = 0;
     R_TRY(ShimResult(m_client_info.program_id.value, "GetSize", runxStorageGetSize_sfMitm(std::addressof(m_object), std::addressof(size))));
+    if (m_origin == StorageOrigin::AppletOut) {
+        ams::runx::LogLine("Процесс %016lx: размер ответного блока по запросу апплета %lld",
+                           static_cast<unsigned long>(m_client_info.program_id.value), static_cast<long long>(size));
+    }
     out.SetValue(size);
     R_SUCCEED();
 }
@@ -372,6 +385,9 @@ Result StorageAccessorImpl::Close() {
         }
     }
 
+    if (m_origin == StorageOrigin::AppletOut) {
+        ams::runx::LogLine("Процесс %016lx: апплет закрыл доступ к ответному блоку командой", static_cast<unsigned long>(m_client_info.program_id.value));
+    }
     R_RETURN(runxAccessorClose_sfMitm(std::addressof(m_object)));
 }
 
@@ -382,6 +398,10 @@ Result StorageAccessorImpl::Write(s64 offset, const ams::sf::InAutoSelectBuffer 
     m_snapshot.reset();
     m_snapshot_size = 0;
 
+    if (m_origin == StorageOrigin::AppletOut) {
+        ams::runx::LogLine("Процесс %016lx: апплет записал в ответный блок %u байт со смещением %lld (содержимое не записывается)",
+                           static_cast<unsigned long>(m_client_info.program_id.value), static_cast<unsigned>(buffer.GetSize()), static_cast<long long>(offset));
+    }
     R_TRY(ShimResult(m_client_info.program_id.value, "Write", runxStorageWrite_sfMitm(std::addressof(m_object), offset, buffer.GetPointer(), buffer.GetSize())));
     R_SUCCEED();
 }
@@ -447,8 +467,13 @@ Result StorageImpl::Open(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::
     RUNX_TRACE("блок данных", "Open");
 
     /* Команда без отказа «нет данных»: любой отказ настоящей службы здесь неожидан и пишется в журнал. */
-    R_RETURN((ForwardAndWrapObject<IStorageAccessor, StorageAccessorImpl>(out, m_client_info.program_id.value, "блок данных", "Open",
-                                                                          m_session, std::addressof(m_object), m_client_info, m_origin)));
+    const Result result = ForwardAndWrapObject<IStorageAccessor, StorageAccessorImpl>(out, m_client_info.program_id.value, "блок данных", "Open",
+                                                                                       m_session, std::addressof(m_object), m_client_info, m_origin);
+    if (R_SUCCEEDED(result)) {
+        ams::runx::LogLine("Процесс %016lx: открыт доступ к %s блоку, объект обёрнут",
+                           static_cast<unsigned long>(m_client_info.program_id.value), StorageOriginName(m_origin));
+    }
+    R_RETURN(result);
 }
 
 Result LibraryAppletSelfAccessorImpl::PopInData(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out) {
@@ -463,6 +488,16 @@ Result LibraryAppletSelfAccessorImpl::PopExtraStorage(ams::sf::Out<ams::sf::Shar
     R_RETURN(this->PopStorage(out, StorageOrigin::Extra, "PopExtraStorage"));
 }
 
+Result LibraryAppletSelfAccessorImpl::PushOutData() {
+    RUNX_TRACE("доступ апплета", "PushOutData");
+
+    /* Наблюдатель. Настоящий запрос несёт объект входа (блок ответа), защита его не принимает и передаёт
+       запрос настоящей службе до обработчика. Обработчик достаётся только запросу без объекта входа. */
+    ams::runx::LogLine("Процесс %016lx: апплет передаёт блок ответа собственным доступом. Запрос передан настоящей службе без обработки",
+                       static_cast<unsigned long>(m_client_info.program_id.value));
+    R_RETURN(sm::mitm::ResultShouldForwardToSession());
+}
+
 Result LibraryAppletSelfAccessorImpl::PopStorage(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out, StorageOrigin origin, const char *command) {
     RUNX_TRACE("доступ апплета", command);
 
@@ -472,7 +507,7 @@ Result LibraryAppletSelfAccessorImpl::PopStorage(ams::sf::Out<ams::sf::SharedPoi
     R_TRY(ForwardCurrentRequest(pid, "доступ апплета", command, std::addressof(m_object), ams::runx::g_process_filter.ShouldLogAllQueries()));
 
     ::Service out_tmp;
-    R_TRY(ReadForwardedObjectResponse(std::addressof(out_tmp), std::addressof(m_object)));
+    R_TRY(ReadForwardedObjectResponse(std::addressof(out_tmp), std::addressof(m_object), command, true));
 
     ams::runx::LogLine("Процесс %016lx: получен %s блок данных апплета, при первом чтении блок разбирается для журнала, имя сервера в адресе страницы заменяется по правилам hosts.txt",
                        pid, StorageOriginName(origin));
@@ -496,7 +531,7 @@ Result LibraryAppletProxyImpl::OpenLibraryAppletSelfAccessor(ams::sf::Out<ams::s
     R_RETURN(result);
 }
 
-Result ReadForwardedObjectResponse(::Service *out_object, ::Service *parent) {
+Result ReadForwardedObjectResponse(::Service *out_object, ::Service *parent, const char *command, bool may_forward) {
     /* Сеанс доменный, если у объекта есть номер: и у корневого объекта, и у объектов-подслужб.
        Функция serviceIsDomain признаёт доменом только корневой объект. */
     const bool is_domain = parent->object_id != 0;
@@ -509,44 +544,69 @@ Result ReadForwardedObjectResponse(::Service *out_object, ::Service *parent) {
     const auto *out_header           = reinterpret_cast<const ::CmifOutHeader *>(is_domain ? data_start + sizeof(::CmifDomainOutHeader) : data_start);
 
     if (out_header->magic != CMIF_OUT_HEADER_MAGIC) {
-        ams::runx::LogLine("Ответ настоящей службы appletAE не разобран: нет заголовка ответа");
+        ams::runx::LogLine("Ответ настоящей службы appletAE на команду %s не разобран: нет заголовка ответа", command);
         R_RETURN(ams::sf::cmif::ResultInvalidInHeader());
     }
 
     /* Отказ службы клиенту как есть: например, код «занята» клиент повторяет сам. */
     if (R_FAILED(out_header->result)) {
         const Result service_result(out_header->result);
-        ams::runx::LogLine("Ответ настоящей службы appletAE с объектом содержит отказ %u-%u, он возвращён клиенту как есть",
+        ams::runx::LogLine("Ответ настоящей службы appletAE на команду %s с объектом содержит отказ %u-%u, он возвращён клиенту как есть",
+                           command,
                            static_cast<unsigned>(service_result.GetModule()), static_cast<unsigned>(service_result.GetDescription()));
         R_RETURN(out_header->result);
     }
 
-    /* Служба согласна: в ответе обязан быть ровно один объект, иначе номер объекта читался бы из чужих данных. */
+    /* Дескрипторы копии в ответе остаются модулю, использовать их некому. */
+    for (u32 i = 0; i < header.num_copy_handles && i < 8; i++) {
+        ::svcCloseHandle(header.copy_handles[i]);
+    }
+
+    /* Служба согласна: в ответе обязан быть ровно один объект, иначе номер объекта читался бы из чужих данных.
+       У этих команд нет выходных данных: номера объектов идут сразу за заголовком ответа. */
+    bool unexpected = false;
+    u32 object_count = 0;
     if (is_domain) {
-        if (domain_header->num_out_objects != 1) {
-            ams::runx::LogLine("Ответ настоящей службы appletAE содержит %u объектов вместо одного и не разбирается",
-                               static_cast<unsigned>(domain_header->num_out_objects));
-            R_RETURN(ams::sf::cmif::ResultInvalidInHeader());
+        object_count = domain_header->num_out_objects;
+        if (object_count == 1) {
+            ::serviceCreateDomainSubservice(out_object, parent, *reinterpret_cast<const u32 *>(out_header + 1));
+        } else {
+            unexpected = true;
+            for (u32 i = 0; i < object_count && i < 8; i++) {
+                ::Service extra;
+                ::serviceCreateDomainSubservice(std::addressof(extra), parent, reinterpret_cast<const u32 *>(out_header + 1)[i]);
+                ::serviceClose(std::addressof(extra));
+            }
         }
-
-        /* У этих команд нет выходных данных: номера объектов идут сразу за заголовком ответа. */
-        ::serviceCreateDomainSubservice(out_object, parent, *reinterpret_cast<const u32 *>(out_header + 1));
     } else {
-        if (header.num_move_handles != 1) {
-            ams::runx::LogLine("Ответ настоящей службы appletAE содержит %u дескрипторов вместо одного и не разбирается",
-                               static_cast<unsigned>(header.num_move_handles));
+        object_count = header.num_move_handles;
+        if (object_count == 1) {
+            ::serviceCreateNonDomainSubservice(out_object, parent, header.move_handles[0]);
+        } else {
+            unexpected = true;
+            for (u32 i = 0; i < object_count && i < 8; i++) {
+                ::svcCloseHandle(header.move_handles[i]);
+            }
+        }
+    }
+
+    if (unexpected) {
+        const s64 data_bytes = static_cast<s64>(header.num_data_words) * 4
+                             - static_cast<s64>(is_domain ? sizeof(::CmifDomainOutHeader) : 0)
+                             - static_cast<s64>(sizeof(::CmifOutHeader)) - static_cast<s64>(object_count) * 4;
+        ams::runx::LogLine("Ответ настоящей службы appletAE на команду %s не похож на ответ с одним объектом: объектов %u, данных %lld байт. Полученное закрыто",
+                           command, static_cast<unsigned>(object_count), static_cast<long long>(data_bytes));
+        if (!may_forward) {
             R_RETURN(ams::sf::cmif::ResultInvalidInHeader());
         }
 
-        ::serviceCreateNonDomainSubservice(out_object, parent, header.move_handles[0]);
+        /* Запрос уже выполнен службой, а собрать такой ответ клиенту модулю нечем. Запрос передаётся службе
+           ещё раз без обработки, и клиент получает её собственный ответ. Команда выполняется дважды, поэтому
+           способ годится только для команд без дескрипторов на входе. */
+        R_RETURN(sm::mitm::ResultShouldForwardToSession());
     }
 
     R_UNLESS(::serviceIsActive(out_object), ams::sf::cmif::ResultInvalidInHeader());
-
-    /* Дескрипторы копии в ответе остаются модулю, использовать их некому. */
-    for (u32 i = 0; i < header.num_copy_handles; i++) {
-        ::svcCloseHandle(header.copy_handles[i]);
-    }
 
     R_SUCCEED();
 }
@@ -587,12 +647,13 @@ Result ForwardCurrentRequest(u64 program_id, const char *object_name, const char
 Result LibraryAppletProxyImpl::CreateStorage(s64 size, ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out) {
     RUNX_TRACE("прокси апплета", "CreateStorage");
 
-    /* Блок, который апплет создаёт для своего ответа: он оборачивается, чтобы при закрытии доступа
-       к нему ответ списком записей превратился в структуру. */
+    /* Блок, который апплет создаёт для своего ответа: он оборачивается, чтобы видеть цепочку ответа
+       (открытие доступа, запись, закрытие) и чтобы при закрытии доступа ответ списком записей мог
+       превратиться в структуру. */
     const Result result = ForwardAndWrapObject<IStorage, StorageImpl>(out, m_client_info.program_id.value, "прокси апплета", "CreateStorage",
                                                                        m_session, std::addressof(m_object), m_client_info, StorageOrigin::AppletOut);
     if (R_SUCCEEDED(result)) {
-        ams::runx::LogLine("Процесс %016lx: апплет создал блок ответа размером %lld, объект обёрнут",
+        ams::runx::LogLine("Процесс %016lx: апплет создал блок ответа (размер %lld), объект обёрнут",
                            static_cast<unsigned long>(m_client_info.program_id.value), static_cast<long long>(size));
     }
     R_RETURN(result);
@@ -610,7 +671,7 @@ Result AppletProxiesServiceImpl::OpenLibraryAppletProxy(const ams::sf::ClientPro
     R_TRY(ForwardCurrentRequest(pid, "служба appletAE", "OpenLibraryAppletProxy", m_forward_service.get(), true));
 
     ::Service proxy;
-    R_TRY(ReadForwardedObjectResponse(std::addressof(proxy), m_forward_service.get()));
+    R_TRY(ReadForwardedObjectResponse(std::addressof(proxy), m_forward_service.get(), "OpenLibraryAppletProxy", false));
 
     /* Новый запуск апплета: ответ его предыдущего запуска больше не ждёт преобразования. */
     g_reply_needs_conversion = false;

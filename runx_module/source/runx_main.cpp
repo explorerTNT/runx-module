@@ -196,7 +196,8 @@ static_assert(AppletPortCount + MaxSessionsPerAppletManager <= 64, "Предел
    значение сверено с ним по исходникам (UserDataTag::Session). */
 constexpr uintptr_t SessionHolderTag = 2;
 
-void LogUnansweredRequest();
+void LogUnansweredRequest(bool for_applet);
+void LogSentReply();
 
 /* Менеджер серверов модуля. Для служб ssl он принимает две службы, для апплета одну; цикл обслуживания
    и приём сеанса общие. */
@@ -238,7 +239,14 @@ template<bool ForApplet>
 void RunxServerManager<ForApplet>::LoopProcessSafely() {
     while (auto *holder = this->WaitSignaled()) {
         const bool is_session = os::GetMultiWaitHolderUserData(holder) == SessionHolderTag;
-        const Result result   = this->Process(holder);
+
+        if (is_session) {
+            /* Буфер потока очищается до приёма запроса: после обработки по нему видно, построен ли новый ответ.
+               Без очистки закрытие сеанса клиентом оставляло бы в буфере прежний ответ. */
+            std::memset(ams::sf::hipc::GetMessageBufferOnTls(), 0, ams::sf::hipc::TlsMessageBufferSize);
+        }
+
+        const Result result = this->Process(holder);
 
         if (R_FAILED(result)) {
             if (!is_session) {
@@ -252,7 +260,7 @@ void RunxServerManager<ForApplet>::LoopProcessSafely() {
         }
 
         if (is_session) {
-            LogUnansweredRequest();
+            LogUnansweredRequest(ForApplet);
         }
     }
 }
@@ -261,7 +269,7 @@ void RunxServerManager<ForApplet>::LoopProcessSafely() {
    его не удалось передать настоящей службе. Сама библиотека причину никуда не передаёт, но запрос остаётся
    в буфере потока, и по нему видно, что прислал клиент. Пишутся только служебные поля: команда, объект
    домена, буферы, дескрипторы. Данные запроса не пишутся. */
-void LogUnansweredRequest() {
+void LogUnansweredRequest(bool for_applet) {
     const ams::sf::cmif::PointerAndSize message(ams::sf::hipc::GetMessageBufferOnTls(), ams::sf::hipc::TlsMessageBufferSize);
     const auto *header = static_cast<const ::HipcHeader *>(message.GetPointer());
 
@@ -273,6 +281,11 @@ void LogUnansweredRequest() {
         case ::CmifCommandType_Control:
         case ::CmifCommandType_ControlWithContext:
             break;
+        case ::CmifCommandType_Invalid:
+            if (for_applet) {
+                LogSentReply();
+            }
+            return;
         default:
             return;
     }
@@ -315,6 +328,69 @@ void LogUnansweredRequest() {
     runx::LogLine("Сеанс закрыт без ответа: библиотека не разобрала запрос. Команда %u, объект домена %u. %s%s%s",
                   static_cast<unsigned>(Read32(cmif + 8)), is_domain ? static_cast<unsigned>(Read32(raw + 4)) : 0,
                   shape, buffers[0] != '\0' ? " Буферы запроса: " : "", buffers);
+}
+
+/* Ответ, отправленный клиенту службы appletAE, когда включена трассировка команд: результат, число объектов
+   и их номера, размер данных. Номер команды к этому времени затёрт, поэтому строка показывает вид ответа
+   настоящей службы на команды, ушедшие без обработки: какие из них создают объекты. Содержимое данных
+   не пишется. Буфер потока перед приёмом запроса очищен, значит заголовок SFCO принадлежит этому ответу. */
+void LogSentReply() {
+    if (!runx::IsCommandTraceEnabled()) {
+        return;
+    }
+
+    void *tls = reinterpret_cast<void *>(ams::sf::hipc::GetMessageBufferOnTls());
+    const ::HipcResponse response = ::hipcParseResponse(tls);
+    const u32 words               = response.num_data_words;
+
+    /* Поля ответа читаются только внутри буфера потока. */
+    const uintptr_t start = reinterpret_cast<uintptr_t>(::cmifGetAlignedDataStart(response.data_words, tls));
+    const uintptr_t end   = reinterpret_cast<uintptr_t>(tls) + ams::sf::hipc::TlsMessageBufferSize;
+    const u32 available   = static_cast<u32>((end - start) / sizeof(u32));
+    if (words < 4 || words > available) {
+        return;
+    }
+
+    const auto *out_header = reinterpret_cast<const ::CmifOutHeader *>(start);
+    const auto *domain_header = reinterpret_cast<const ::CmifDomainOutHeader *>(start);
+    const bool is_domain = out_header->magic != CMIF_OUT_HEADER_MAGIC;
+    if (is_domain) {
+        if (words < 8) {
+            return;
+        }
+        out_header = reinterpret_cast<const ::CmifOutHeader *>(start + sizeof(::CmifDomainOutHeader));
+        if (out_header->magic != CMIF_OUT_HEADER_MAGIC) {
+            return;
+        }
+    }
+
+    const Result result(out_header->result);
+    const u32 objects = is_domain ? domain_header->num_out_objects : response.num_move_handles;
+    const u32 ids_count = std::min<u32>(objects, 8);
+    if (is_domain && 8 + 4 * ids_count > words) {
+        return;
+    }
+
+    char ids_text[128];
+    ids_text[0] = '\0';
+    if (is_domain && ids_count > 0) {
+        const auto *ids = reinterpret_cast<const u32 *>(out_header + 1);
+        size_t used = util::Strlcpy(ids_text, ", номера ", sizeof(ids_text));
+        for (u32 i = 0; i < ids_count && used + 12 < sizeof(ids_text); i++) {
+            u32 id;
+            std::memcpy(std::addressof(id), ids + i, sizeof(id));
+            used += static_cast<size_t>(util::SNPrintf(ids_text + used, sizeof(ids_text) - used, "%s%u", i == 0 ? "" : ", ", static_cast<unsigned>(id)));
+        }
+    }
+
+    const s64 data_bytes = static_cast<s64>(words) * 4
+                         - static_cast<s64>(is_domain ? sizeof(::CmifDomainOutHeader) : 0)
+                         - static_cast<s64>(sizeof(::CmifOutHeader)) - static_cast<s64>(ids_count) * 4;
+
+    runx::LogLine("Ответ службы appletAE клиенту: результат %u-%u, объектов %u%s, данных %lld байт, дескрипторов копии %u и перемещения %u",
+                  static_cast<unsigned>(result.GetModule()), static_cast<unsigned>(result.GetDescription()),
+                  static_cast<unsigned>(objects), ids_text, static_cast<long long>(data_bytes),
+                  static_cast<unsigned>(response.num_copy_handles), static_cast<unsigned>(response.num_move_handles));
 }
 
 ServerManager g_server_manager_for_user;

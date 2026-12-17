@@ -26,7 +26,14 @@ namespace ams::runx::sf::impl {
                 size_t m_size;
                 size_t m_used;
             public:
+                /* Метка: строка уже заполнена, текст дописывается в её конец. */
+                struct KeepText{};
+
                 ShapeText(char *text, size_t size, const char *title) : m_text(text), m_size(size), m_used(util::Strlcpy(text, title, size)) {
+                    this->Clamp();
+                }
+
+                ShapeText(char *text, size_t size, KeepText) : m_text(text), m_size(size), m_used(std::strlen(text)) {
                     this->Clamp();
                 }
 
@@ -56,6 +63,36 @@ namespace ams::runx::sf::impl {
                     }
                     this->Append("; ");
                 }
+
+                /* Поля заголовка домена: запрос пришёл на сеансе-домене, когда у контекста есть процессор домена.
+                   Заголовок лежит на два заголовка раньше данных команды, полученных обработчиком. Пишутся размер
+                   сообщения по заголовку (заголовок команды и данные команды) и номера объектов входа: они стоят
+                   сразу за данными команды. Идентификатор объекта, к которому адресован запрос, не пишется. */
+                void AppendDomain(const ams::sf::cmif::ServiceDispatchContext &ctx, const ams::sf::cmif::PointerAndSize &in_raw_data) {
+                    if (ctx.processor == nullptr) {
+                        return;
+                    }
+
+                    const auto *domain_header = reinterpret_cast<const ::CmifDomainInHeader *>(in_raw_data.GetAddress() - sizeof(::CmifDomainInHeader) - sizeof(::CmifInHeader));
+                    const u32 message_size = domain_header->data_size;
+                    const u32 data_size    = message_size >= sizeof(::CmifInHeader) ? message_size - sizeof(::CmifInHeader) : 0;
+                    const u32 object_count = static_cast<u32>(domain_header->num_in_objects);
+                    this->Append(". Домен: сообщение %u байт, из них данные команды %u байт, объектов входа %u",
+                                 static_cast<unsigned>(message_size), static_cast<unsigned>(data_size),
+                                 static_cast<unsigned>(object_count));
+
+                    const u32 count = std::min<u32>(object_count, 8);
+                    if (count > 0) {
+                        const auto *ids = reinterpret_cast<const u32 *>(in_raw_data.GetAddress() + in_raw_data.GetSize());
+                        this->Append(" (номера");
+                        for (u32 i = 0; i < count; i++) {
+                            u32 id;
+                            std::memcpy(std::addressof(id), ids + i, sizeof(id));
+                            this->Append("%s%u", i == 0 ? " " : ", ", static_cast<unsigned>(id));
+                        }
+                        this->Append(")");
+                    }
+                }
             private:
                 void Clamp() {
                     if (m_used >= m_size) {
@@ -76,6 +113,32 @@ namespace ams::runx::sf::impl {
             m_used += static_cast<size_t>(util::VSNPrintf(m_text + m_used, m_size - m_used, format, vl));
             va_end(vl);
             this->Clamp();
+        }
+
+        /* Дописывает к готовому описанию запроса поля заголовка домена. */
+        void AppendDomainShape(char *text, size_t text_size, const ams::sf::cmif::ServiceDispatchContext &ctx, const ams::sf::cmif::PointerAndSize &in_raw_data) {
+            ShapeText shape(text, text_size, ShapeText::KeepText{});
+            shape.AppendDomain(ctx, in_raw_data);
+        }
+
+        /* Строки журнала для запроса, который передаётся настоящей службе без обработки: причина, результат
+           последней проверки, служебные поля, поля заголовка домена, буферы. Данные запроса не пишутся. */
+        void LogForwardedRequest(const char *interface_name, u32 command_id, const ams::sf::cmif::ServiceDispatchContext &ctx, const ams::sf::cmif::PointerAndSize &in_raw_data, const char *reason, Result check_result) {
+            const auto pid = static_cast<unsigned long>(ctx.request.meta.send_pid != 0 ? ctx.request.pid : 0);
+
+            char shape[0x300];
+            DescribeRequestShape(shape, sizeof(shape), ctx.request);
+            AppendDomainShape(shape, sizeof(shape), ctx, in_raw_data);
+
+            ams::runx::LogLine("Процесс %016lx, %s, команда %u: %s Последняя проверка вернула %u-%u. %s",
+                               pid, interface_name, static_cast<unsigned>(command_id), reason,
+                               static_cast<unsigned>(check_result.GetModule()), static_cast<unsigned>(check_result.GetDescription()), shape);
+
+            char buffers[0x180];
+            DescribeRequestBuffers(buffers, sizeof(buffers), ctx.request);
+            if (buffers[0] != '\0') {
+                ams::runx::LogLine("Процесс %016lx, %s, команда %u: буферы запроса: %s", pid, interface_name, static_cast<unsigned>(command_id), buffers);
+            }
         }
 
     }
@@ -110,21 +173,19 @@ namespace ams::runx::sf::impl {
         shape.AppendStatics(data.send_statics, meta.num_send_statics);
     }
 
-    void LogRequestShape(const char *interface_name, u32 command_id, const ams::sf::cmif::ServiceDispatchContext &ctx, Result check_result) {
-        const auto pid = static_cast<unsigned long>(ctx.request.meta.send_pid != 0 ? ctx.request.pid : 0);
+    void LogRequestShape(const char *interface_name, u32 command_id, const ams::sf::cmif::ServiceDispatchContext &ctx, const ams::sf::cmif::PointerAndSize &in_raw_data, Result check_result) {
+        /* Объект входа, которого нет в домене модуля, это штатный случай: его создала настоящая служба без
+           обёртки, и запрос к нему идёт туда же. */
+        const char *reason = ams::sf::cmif::ResultInvalidNumInObjects::Includes(check_result)
+                           ? "команда передаёт объекты входа, а закреплённая версия библиотеки их не разбирает; запрос передан настоящей службе без обработки."
+                           : "запрос не подходит под объявление команды и передан настоящей службе без обработки.";
+        LogForwardedRequest(interface_name, command_id, ctx, in_raw_data, reason, check_result);
+    }
 
-        char shape[0x180];
-        DescribeRequestShape(shape, sizeof(shape), ctx.request);
-
-        ams::runx::LogLine("Процесс %016lx, %s, команда %u: запрос не подходит под объявление команды и передан настоящей службе без обработки. Последняя проверка вернула %u-%u. %s",
-                           pid, interface_name, static_cast<unsigned>(command_id),
-                           static_cast<unsigned>(check_result.GetModule()), static_cast<unsigned>(check_result.GetDescription()), shape);
-
-        char buffers[0x180];
-        DescribeRequestBuffers(buffers, sizeof(buffers), ctx.request);
-        if (buffers[0] != '\0') {
-            ams::runx::LogLine("Процесс %016lx, %s, команда %u: буферы запроса: %s", pid, interface_name, static_cast<unsigned>(command_id), buffers);
-        }
+    void LogRejectedBeforeHandler(const char *interface_name, u32 command_id, const ams::sf::cmif::ServiceDispatchContext &ctx, const ams::sf::cmif::PointerAndSize &in_raw_data, Result result) {
+        LogForwardedRequest(interface_name, command_id, ctx, in_raw_data,
+                            "защита приняла запрос, а библиотека отвергла его до обработчика; запрос передан настоящей службе без обработки.",
+                            result);
     }
 
 }

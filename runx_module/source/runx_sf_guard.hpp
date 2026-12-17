@@ -23,7 +23,8 @@
    возвращает ошибку, закрывает сеанс клиента и ничего не пишет в журнал, а клиент падает с «сеанс закрыт».
    Здесь та же проверка выполняется заранее, средствами самой библиотеки. Запрос, не подходящий ни под один
    допустимый вид, передаётся настоящей службе без изменений, как команда без обработчика, а его служебные
-   поля пишутся в журнал.
+   поля пишутся в журнал. Отказ самой библиотеки до обработчика (её проверка прошла иначе, чем в защите) тоже
+   передаётся службе с записью в журнал: сеанс клиента защита не закрывает никогда.
    Интерфейсы получают такую защиту только внутри блока с подменой макроса (см. конец файла); интерфейсы
    службы TLS описаны в других файлах со штатным макросом библиотеки и не затронуты. */
 
@@ -63,6 +64,29 @@ namespace ams::runx::sf::impl {
         static constexpr const char *Name = "объект модуля";
     };
 
+    /* Метаданные, по которым библиотека проверяет запрос перед обработчиком. На сеансе без домена это метаданные
+       самой команды. На сеансе-домене процессор домена расширяет их заголовком домена и номерами объектов
+       (то же преобразование, что в DomainServiceObjectProcessor::GetRuntimeMetadata), и порог размера данных
+       получается на 0x10 байт выше. Проверка сборки 0.2.13 шла по метаданным команды: запрос команды 10 прокси
+       апплета прошёл её, библиотека затем отвергла его собственной проверкой и закрыла сеанс молча. */
+    template<typename CommandMeta>
+    ALWAYS_INLINE ams::sf::cmif::ServerMessageRuntimeMetadata GetCheckMetadata(bool is_domain) {
+        const auto command = CommandMeta::RuntimeMetadata;
+        if (!is_domain) {
+            return command;
+        }
+
+        constexpr size_t ObjectIdSize = sizeof(ams::sf::cmif::DomainObjectId);
+        return ams::sf::cmif::ServerMessageRuntimeMetadata{
+            .in_data_size            = static_cast<u16>(command.GetInDataSize()  + command.GetInObjectCount() * ObjectIdSize),
+            .unaligned_out_data_size = static_cast<u16>(command.GetOutDataSize() + command.GetOutObjectCount() * ObjectIdSize),
+            .in_headers_size         = static_cast<u8>(command.GetInHeadersSize()  + sizeof(::CmifDomainInHeader)),
+            .out_headers_size        = static_cast<u8>(command.GetOutHeadersSize() + sizeof(::CmifDomainOutHeader)),
+            .in_object_count         = 0,
+            .out_object_count        = 0,
+        };
+    }
+
     /* Проверяет запрос по аргументам Arguments теми же средствами, которыми пользуется библиотека:
        число объектов входа, служебные поля, буферы, объекты входа из домена. Ничего не меняет ни в буфере
        запроса, ни в обработчиках библиотеки: те подключаются к цепочке только один раз, при настоящем
@@ -70,23 +94,25 @@ namespace ams::runx::sf::impl {
     template<typename... Arguments>
     ALWAYS_INLINE Result CheckRequestFitsDeclaration(const ams::sf::cmif::ServiceDispatchContext &ctx, const ams::sf::cmif::PointerAndSize &in_raw_data) {
         using CommandMeta = ams::sf::impl::CommandMetaInfo<Arguments...>;
-        constexpr auto runtime_metadata = CommandMeta::RuntimeMetadata;
 
         /* На сеансе-домене библиотека требует то же число объектов входа, что объявлено в команде.
            Число стоит в заголовке сообщения домена. Перед обработчиком данные идут так: заголовок домена,
            заголовок команды, данные команды. Обработчик получает указатель на данные, поэтому заголовок
            домена лежит на два заголовка раньше. Заголовок сверяется с тем, что получил обработчик: иначе
            это не сообщение домена, и читать в нём ничего нельзя. */
-        if (ctx.processor != nullptr) {
+        const bool is_domain = ctx.processor != nullptr;
+        if (is_domain) {
             constexpr size_t HeadersSize = sizeof(::CmifDomainInHeader) + sizeof(::CmifInHeader);
             const auto *domain_header = reinterpret_cast<const ::CmifDomainInHeader *>(in_raw_data.GetAddress() - HeadersSize);
             const bool is_domain_message = domain_header->type == ::CmifDomainRequestType_SendMessage
                                         && static_cast<size_t>(domain_header->data_size) == in_raw_data.GetSize() + sizeof(::CmifInHeader);
             R_UNLESS(is_domain_message, ams::sf::cmif::ResultInvalidInHeader());
-            R_UNLESS(domain_header->num_in_objects == runtime_metadata.GetInObjectCount(), ams::sf::cmif::ResultInvalidNumInObjects());
+            R_UNLESS(domain_header->num_in_objects == CommandMeta::RuntimeMetadata.GetInObjectCount(), ams::sf::cmif::ResultInvalidNumInObjects());
         } else {
-            R_UNLESS(runtime_metadata.GetInObjectCount() == 0, ams::sf::cmif::ResultInvalidNumInObjects());
+            R_UNLESS(CommandMeta::RuntimeMetadata.GetInObjectCount() == 0, ams::sf::cmif::ResultInvalidNumInObjects());
         }
+
+        const auto runtime_metadata = GetCheckMetadata<CommandMeta>(is_domain);
 
         ams::sf::impl::HipcCommandProcessor<CommandMeta> processor;
         R_TRY(processor.PrepareForProcess(ctx, runtime_metadata));
@@ -105,6 +131,14 @@ namespace ams::runx::sf::impl {
         R_SUCCEED();
     }
 
+    /* Обработчик текущей команды вызван библиотекой. Пока ложно, отказ библиотеки относится к её собственной
+       проверке до обработчика. Защищённые команды обслуживает один поток менеджера апплета, как и контекст. */
+    inline constinit bool g_handler_entered = false;
+
+    ALWAYS_INLINE void NoteHandlerEntered() {
+        g_handler_entered = true;
+    }
+
     template<typename Variant>
     struct VariantRunner;
 
@@ -114,9 +148,15 @@ namespace ams::runx::sf::impl {
             R_RETURN((CheckRequestFitsDeclaration<Arguments...>(ctx, in_raw_data)));
         }
 
-        /* Обычный вызов команды библиотекой: она повторяет проверку, разбирает аргументы и вызывает обработчик. */
+        /* Обычный вызов команды библиотекой: она повторяет проверку, разбирает аргументы и вызывает обработчик.
+           Обёртка обработчика отмечает его вызов: отказ без этой отметки значит, что запрос отвергла сама
+           библиотека до обработчика. */
         static ALWAYS_INLINE Result Run(::CmifOutHeader **out_header_ptr, ams::sf::cmif::ServiceDispatchContext &ctx, const ams::sf::cmif::PointerAndSize &in_raw_data) {
-            R_RETURN((ams::sf::impl::InvokeServiceCommandImplCommon<ams::sf::impl::CommandMetaInfo<Arguments...>, Arguments...>(out_header_ptr, ctx, in_raw_data, InvokeImpl)));
+            R_RETURN((ams::sf::impl::InvokeServiceCommandImplCommon<ams::sf::impl::CommandMetaInfo<Arguments...>, Arguments...>(out_header_ptr, ctx, in_raw_data,
+                +[](::ams::sf::IServiceObject *object, Arguments &&... args) -> Result {
+                    ams::runx::sf::impl::NoteHandlerEntered();
+                    R_RETURN(InvokeImpl(object, std::forward<Arguments>(args)...));
+                })));
         }
     };
 
@@ -139,12 +179,19 @@ namespace ams::runx::sf::impl {
     }
 
     /* Пишет служебные поля запроса, который не подошёл ни под один вид, и результат последней проверки.
-       Данные запроса не пишутся. */
-    void LogRequestShape(const char *interface_name, u32 command_id, const ams::sf::cmif::ServiceDispatchContext &ctx, Result check_result);
+       Данные запроса не пишутся. Из заголовка домена пишутся только размеры и номера объектов входа. */
+    void LogRequestShape(const char *interface_name, u32 command_id, const ams::sf::cmif::ServiceDispatchContext &ctx, const ams::sf::cmif::PointerAndSize &in_raw_data, Result check_result);
+
+    /* Пишет то же для запроса, который защита приняла, а библиотека отвергла до обработчика. */
+    void LogRejectedBeforeHandler(const char *interface_name, u32 command_id, const ams::sf::cmif::ServiceDispatchContext &ctx, const ams::sf::cmif::PointerAndSize &in_raw_data, Result result);
 
     /* Вызывает первый вид, которому соответствует запрос. Если такого нет, запрос передаётся настоящей службе.
        Проверка последнего вида повторяется для журнала: её результат показывает, какая проверка не прошла.
-       Проверка ничего не меняет, поэтому повтор безопасен. */
+       Проверка ничего не меняет, поэтому повтор безопасен.
+       Отказ библиотеки до обработчика тоже передаётся настоящей службе: обработчик не вызван, службе ничего
+       не отправлено и ответ не готовился, поэтому сохранённый запрос уходит ей байт в байт, как команда без
+       обработчика. Иначе библиотека закрыла бы сеанс клиента без ответа и без записи в журнал (сборки 0.2.12
+       и 0.2.13). */
     template<typename Variants, typename NameTrait, u32 CommandId, size_t Index = 0>
     ALWAYS_INLINE Result InvokeFittingVariant(::CmifOutHeader **out_header_ptr, ams::sf::cmif::ServiceDispatchContext &ctx, const ams::sf::cmif::PointerAndSize &in_raw_data) {
         using Runner = VariantRunner<std::tuple_element_t<Index, Variants>>;
@@ -156,8 +203,14 @@ namespace ams::runx::sf::impl {
 
         if (R_SUCCEEDED(Runner::Fits(ctx, in_raw_data))) {
             g_dispatch_context = std::addressof(ctx);
+            g_handler_entered  = false;
             const Result result = Runner::Run(out_header_ptr, ctx, in_raw_data);
             g_dispatch_context = nullptr;
+
+            if (R_FAILED(result) && !g_handler_entered) {
+                LogRejectedBeforeHandler(NameTrait::Name, CommandId, ctx, in_raw_data, result);
+                R_RETURN(sm::mitm::ResultShouldForwardToSession());
+            }
             R_RETURN(result);
         }
 
@@ -165,7 +218,7 @@ namespace ams::runx::sf::impl {
             R_RETURN((InvokeFittingVariant<Variants, NameTrait, CommandId, Index + 1>(out_header_ptr, ctx, in_raw_data)));
         }
 
-        LogRequestShape(NameTrait::Name, CommandId, ctx, Runner::Fits(ctx, in_raw_data));
+        LogRequestShape(NameTrait::Name, CommandId, ctx, in_raw_data, Runner::Fits(ctx, in_raw_data));
         R_RETURN(sm::mitm::ResultShouldForwardToSession());
     }
 

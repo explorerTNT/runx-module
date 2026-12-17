@@ -23,6 +23,9 @@
 /* Перехват службы appletAE для веб-апплета. Модуль оборачивает только цепочку, по которой апплет
    получает данные запуска: прокси апплета, собственный доступ, блок данных и чтение его содержимого.
    Остальные команды и объекты библиотека передаёт настоящей службе без изменений.
+   Команда 1 собственного доступа (передача блока ответа) служит наблюдателем: запрос несёт объект входа,
+   а закреплённая версия библиотеки объекты входа не разбирает, поэтому защита пишет в журнал служебные поля
+   и номер объекта входа и передаёт запрос настоящей службе без обработки.
    Интерфейсы и номера команд по открытому описанию служб менеджера апплетов.
    Каждая команда защищена (runx_sf_guard.hpp): запрос, который не подходит под объявление, передаётся
    настоящей службе без обработки, а его служебные поля пишутся в журнал. Ошибка в объявлении команды
@@ -47,8 +50,9 @@ AMS_SF_DEFINE_MITM_INTERFACE(ams::runx::applet::sf, IStorage, AMS_INTERFACE_ISTO
 
 #define AMS_INTERFACE_ILIBRARYAPPLETSELFACCESSOR_INFO(C, H) \
     AMS_SF_METHOD_INFO(C, H, 0, Result, PopInData, (ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out), (out)) \
+    AMS_SF_METHOD_INFO(C, H, 1, Result, PushOutData, (), ()) \
     AMS_SF_METHOD_INFO(C, H, 2, Result, PopInteractiveInData, (ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out), (out)) \
-    AMS_SF_METHOD_INFO(C, H, 17, Result, PopExtraStorage, (ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out), (out))
+    AMS_SF_METHOD_INFO(C, H, 20, Result, PopExtraStorage, (ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out), (out))
 
 AMS_SF_DEFINE_MITM_INTERFACE(ams::runx::applet::sf, ILibraryAppletSelfAccessor, AMS_INTERFACE_ILIBRARYAPPLETSELFACCESSOR_INFO, 0x5258A003)
 
@@ -93,10 +97,14 @@ namespace ams::runx::applet::sf::impl {
        службы, которому адресован запрос (его сеанс и номер уже в запросе, параметр нужен для сеанса). */
     Result ForwardCurrentRequest(u64 program_id, const char *object_name, const char *command, ::Service *session, bool log_failure);
 
-    /* Разбирает ответ настоящей службы, лежащий в буфере потока, на команду с одним выходным объектом.
+    /* Разбирает ответ настоящей службы, лежащий в буфере потока, на команду command с одним выходным объектом.
        Отказ службы возвращается как есть. При успехе объект настоящей службы записывается в out_object:
-       для сеанса-домена это объект с тем же сеансом и номером из ответа, для сеанса без домена новый сеанс. */
-    Result ReadForwardedObjectResponse(::Service *out_object, ::Service *parent);
+       для сеанса-домена это объект с тем же сеансом и номером из ответа, для сеанса без домена новый сеанс.
+       Если успешный ответ другого вида (не один объект), полученные объекты и дескрипторы закрываются, и
+       при may_forward возвращается результат передачи запроса службе без обработки: клиент получит её
+       собственный ответ, команда выполнится дважды. Без may_forward возвращается отказ: запрос с
+       дескриптором на входе повторять нельзя. */
+    Result ReadForwardedObjectResponse(::Service *out_object, ::Service *parent, const char *command, bool may_forward);
 
     template<typename Interface, typename Impl, typename... Args>
     bool EmplaceWrappedObject(ams::sf::Out<ams::sf::SharedPointer<Interface>> out, ::Service *forward_object, Args &&... args);
@@ -110,7 +118,7 @@ namespace ams::runx::applet::sf::impl {
         R_TRY(ForwardCurrentRequest(program_id, object_name, command, forward_object, true));
 
         ::Service returned;
-        R_TRY(ReadForwardedObjectResponse(std::addressof(returned), forward_object));
+        R_TRY(ReadForwardedObjectResponse(std::addressof(returned), forward_object, command, true));
 
         /* Запрос уже передан службе, повторить его без обработки нельзя: возвращается отказ. */
         if (!EmplaceWrappedObject<Interface, Impl>(out, std::addressof(returned), session, std::forward<Args>(args)...)) {
@@ -140,6 +148,7 @@ namespace ams::runx::applet::sf::impl {
 
         if (object_id != 0) {
             /* Сеанс переведён в домен: идентификатор объекта общий с настоящей службой. */
+            ams::runx::LogLine("Объект настоящей службы appletAE зарегистрирован в домене модуля под номером %u", static_cast<unsigned>(object_id));
             out.SetValue(
                 ams::sf::CreateSharedObjectEmplaced<Interface, Impl>(std::forward<Args>(args)..., wrapped),
                 ams::sf::cmif::DomainObjectId{object_id});
@@ -207,6 +216,10 @@ namespace ams::runx::applet::sf::impl {
             Result PopInData(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out);
             Result PopInteractiveInData(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out);
             Result PopExtraStorage(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out);
+
+            /* Наблюдатель: запрос передаётся настоящей службе без обработки. Настоящий запрос несёт объект
+               входа и до обработчика не доходит: его записывает в журнал защита. */
+            Result PushOutData();
 
         private:
             Result PopStorage(ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>> out, StorageOrigin origin, const char *command);
@@ -287,6 +300,38 @@ namespace ams::runx::sf::impl {
             return std::tuple{
                 DeclaredVariant<Method, Concrete, Arguments...>::Make(),
                 CommandVariant<&GuardedCommand::InvokeWithoutAttribute, std::tuple<const ams::sf::ClientProcessId &, ams::sf::CopyHandle &&, OutProxy>>{},
+            };
+        }
+    };
+
+    /* Команда 10 прокси апплета (создание блока) подаётся браузером с полем размера, которое по открытому
+       описанию занимает 8 байтов, но проверка 0.2.13 показала, что запрос короче этого объявления: он прошёл
+       защиту с порогом по метаданным команды и был отвергнут библиотекой с порогом сеанса-домена. Поэтому
+       перечислены три вида: поле на 8 байтов, поле на 4 байта, поля нет. Размер модулю не нужен, он пишется
+       только в журнал. */
+    template<>
+    struct GuardedCommand<ams::runx::applet::sf::ILibraryAppletProxy, 10> {
+        using OutStorage = ams::sf::Out<ams::sf::SharedPointer<ams::runx::applet::sf::IStorage>>;
+
+        static Result InvokeWithSmallSize(ams::sf::IServiceObject *object, u32 &&size, OutStorage &&out) {
+            using Interface = ams::runx::applet::sf::ILibraryAppletProxy;
+            ams::runx::LogLine("Команда 10 прокси апплета подана с полем на 4 байта (значение %u): вид запроса отличается от открытого описания",
+                               static_cast<unsigned>(size));
+            R_RETURN(static_cast<Interface *>(object)->CreateStorage(static_cast<s64>(size), std::move(out)));
+        }
+
+        static Result InvokeWithoutSize(ams::sf::IServiceObject *object, OutStorage &&out) {
+            using Interface = ams::runx::applet::sf::ILibraryAppletProxy;
+            ams::runx::LogLine("Команда 10 прокси апплета подана без поля размера: вид запроса отличается от открытого описания");
+            R_RETURN(static_cast<Interface *>(object)->CreateStorage(-1, std::move(out)));
+        }
+
+        template<auto Method, typename Concrete, typename... Arguments>
+        static constexpr auto GetVariants() {
+            return std::tuple{
+                DeclaredVariant<Method, Concrete, Arguments...>::Make(),
+                CommandVariant<&GuardedCommand::InvokeWithSmallSize, std::tuple<u32, OutStorage>>{},
+                CommandVariant<&GuardedCommand::InvokeWithoutSize, std::tuple<OutStorage>>{},
             };
         }
     };
