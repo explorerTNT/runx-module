@@ -608,7 +608,7 @@ inline bool HasScheme(const uint8_t *text, size_t length, const char *name) {
     return index + 3 <= length && text[index] == ':' && text[index + 1] == '/' && text[index + 2] == '/';
 }
 
-/* Вид апплета «вход в аккаунт»: браузер привязки, адрес возврата с результатом входа во фрагменте. */
+/* Вид апплета «вход в аккаунт»: браузер привязки, адрес возврата с кодом авторизации. */
 constexpr uint32_t AppletKindLogin = 2;
 
 /* Запись адреса возврата (CallbackUrl, открытое описание): адрес схемы nintendo, к которому уходит страница
@@ -622,11 +622,13 @@ constexpr size_t QueryValueTextMax = 512;
 /* Наибольшая длина описания строки запроса адреса для журнала. */
 constexpr size_t QueryDescriptionMax = 512;
 
-/* Результат входа лежит во фрагменте адреса возврата, после знака решётка (открытый пример адреса
-   возврата того же сервера аккаунтов): session_state, если он был в адресе страницы, session_token_code
-   и state. В строке запроса адреса возврата (после знака вопроса) процесс аккаунтов результат не находит
-   и отвергает ответ локально, ошибкой 2124-3122, до обращения к серверу (проверки 0.2.17 и 0.2.18). */
-constexpr const char *SessionStateName = "session_state";
+/* Параметр адреса возврата, в котором консоль ждёт результат входа. Адрес страницы консоли содержит
+   response_type=code с вызовом PKCE (журнал сборки 0.2.19): консоль заказывает обычный код авторизации,
+   и код привязки передаётся ей в строке запроса адреса возврата под именем code. Параметр
+   session_token_code приложения NSO (в строке запроса или во фрагменте адреса) процесс аккаунтов
+   не находит и отвергает ответ локально, ошибкой 2124-3122, до обращения к серверу
+   (проверки 0.2.17, 0.2.18 и 0.2.19). */
+constexpr const char *CodeParameterName = "code";
 
 /* Копирует из адреса страницы значение параметра строки запроса в том виде, в каком оно записано в адресе.
        Параметры идут после «?» и разделяются «&»; имя и значение разделяет «=»; фрагмент после «#» в строку
@@ -788,12 +790,11 @@ inline size_t DescribeQueryParameters(const uint8_t *text, size_t size, char *ou
     return count;
 }
 
-/* Собирает адрес возврата с результатом входа: адрес возврата, решётка, во фрагменте session_state
-   (если задан), session_token_code и state (если задан). Возвращает число знаков адреса без нуля; 0, если
-   код не задан, в адресе возврата уже есть запрос или фрагмент, в параметрах встречается разделитель
-   либо адрес не помещается в буфер (тогда буфер пуст). */
-inline size_t BuildCallbackFragment(char *out, size_t out_size, const char *callback, const char *session_state,
-                                    const char *code, const char *state) {
+/* Собирает адрес возврата с результатом входа: адрес возврата, знак вопроса, code (код привязки)
+   и state (если задан). Возвращает число знаков адреса без нуля; 0, если код не задан, в адресе
+   возврата уже есть запрос или фрагмент, в state встречается разделитель либо адрес не помещается
+   в буфер (тогда буфер пуст). */
+inline size_t BuildCallback(char *out, size_t out_size, const char *callback, const char *code, const char *state) {
     if (out == nullptr || out_size == 0) {
         return 0;
     }
@@ -806,26 +807,20 @@ inline size_t BuildCallbackFragment(char *out, size_t out_size, const char *call
             return 0;
         }
     }
-    /* Значения перенесены из строки запроса адреса страницы и разделителей не содержат; проверка на случай
+    /* state перенесён из строки запроса адреса страницы и разделителей не содержит; проверка на случай
        иного источника. */
-    const char *const carried[] = {session_state, state};
-    for (const char *value : carried) {
-        for (const char *symbol = value; symbol != nullptr && *symbol != '\0'; symbol++) {
-            if (*symbol == '&' || *symbol == '#') {
-                return 0;
-            }
+    for (const char *symbol = state; symbol != nullptr && *symbol != '\0'; symbol++) {
+        if (*symbol == '&' || *symbol == '#' || *symbol == '?') {
+            return 0;
         }
     }
 
-    const bool with_session_state = session_state != nullptr && session_state[0] != '\0';
     const bool with_state = state != nullptr && state[0] != '\0';
     size_t used = 0;
     const bool fits = AppendText(out, out_size, used, callback)
-                      && AppendText(out, out_size, used, "#")
-                      && (!with_session_state
-                          || (AppendText(out, out_size, used, SessionStateName) && AppendText(out, out_size, used, "=")
-                              && AppendText(out, out_size, used, session_state) && AppendText(out, out_size, used, "&")))
-                      && AppendText(out, out_size, used, "session_token_code=") && AppendText(out, out_size, used, code)
+                      && AppendText(out, out_size, used, "?")
+                      && AppendText(out, out_size, used, CodeParameterName) && AppendText(out, out_size, used, "=")
+                      && AppendText(out, out_size, used, code)
                       && (!with_state || (AppendText(out, out_size, used, "&state=") && AppendText(out, out_size, used, state)));
     if (!fits) {
         out[0] = '\0';

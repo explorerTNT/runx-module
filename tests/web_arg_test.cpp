@@ -383,27 +383,28 @@ static void TestQueryParameter() {
     count = DescribeQueryParameters(reinterpret_cast<const uint8_t *>(page), std::strlen(page), narrow, sizeof(narrow));
     check(count == 2 && std::strcmp(narrow, "client_id (3), redirect_uri (31)...") == 0, "не поместившийся параметр обрывает список");
 
-    /* Адрес возврата: результат входа во фрагменте адреса, после решётки. */
+    /* Адрес возврата: код авторизации в строке запроса адреса, как отвечает сервер на response_type=code. */
     char state[QueryValueTextMax];
-    char session_state[QueryValueTextMax];
     check(CopyQueryParameter(reinterpret_cast<const uint8_t *>(page), std::strlen(page), "state", state, sizeof(state)) == 7, "state для адреса возврата");
-    check(CopyQueryParameter(reinterpret_cast<const uint8_t *>(page), std::strlen(page), SessionStateName, session_state, sizeof(session_state)) == 9, "session_state для адреса возврата");
     char reply_url[CommonReplyUrlSize];
-    const char *expected = "nintendo://account.nx.sys#session_state=Session-1&session_token_code=CODE&state=State-1";
-    size_t built = BuildCallbackFragment(reply_url, sizeof(reply_url), "nintendo://account.nx.sys", session_state, "CODE", state);
-    check(built == std::strlen(expected) && std::strcmp(reply_url, expected) == 0, "адрес возврата: результат входа во фрагменте после решётки");
-    built = BuildCallbackFragment(reply_url, sizeof(reply_url), "nintendo://account.nx.sys", nullptr, "CODE", nullptr);
-    check(built == 49 && std::strcmp(reply_url, "nintendo://account.nx.sys#session_token_code=CODE") == 0, "адрес возврата без необязательных параметров");
-    built = BuildCallbackFragment(reply_url, sizeof(reply_url), "nintendo://account.nx.sys", "", std::string(768, 'a').c_str(), "");
-    check(built == 813 && std::strchr(reply_url, '?') == nullptr && std::strchr(reply_url, '#') == reply_url + 25, "код предельной длины помещается, строки запроса в адресе нет");
-    check(BuildCallbackFragment(reply_url, sizeof(reply_url), "nintendo://account.nx.sys?x", nullptr, "CODE", nullptr) == 0 && reply_url[0] == '\0', "адрес возврата со строкой запроса не годится");
-    check(BuildCallbackFragment(reply_url, sizeof(reply_url), "nintendo://account.nx.sys#f", nullptr, "CODE", nullptr) == 0, "адрес возврата с фрагментом не годится");
-    check(BuildCallbackFragment(reply_url, sizeof(reply_url), "nintendo://account.nx.sys", nullptr, "", nullptr) == 0, "без кода адрес не строится");
-    check(BuildCallbackFragment(reply_url, sizeof(reply_url), "nintendo://account.nx.sys", nullptr, "CODE", "a&b") == 0, "state с разделителем не годится");
-    check(BuildCallbackFragment(reply_url, sizeof(reply_url), "nintendo://account.nx.sys", "a#b", "CODE", nullptr) == 0, "session_state с разделителем не годится");
-    check(BuildCallbackFragment(reply_url, sizeof(reply_url), nullptr, nullptr, "CODE", nullptr) == 0, "без адреса возврата 0");
-    built = BuildCallbackFragment(reply_url, 48, "nintendo://account.nx.sys", nullptr, "CODE", nullptr);
+    const char *expected = "nintendo://account.nx.sys?code=CODE&state=State-1";
+    size_t built = BuildCallback(reply_url, sizeof(reply_url), "nintendo://account.nx.sys", "CODE", state);
+    check(built == std::strlen(expected) && std::strcmp(reply_url, expected) == 0, "адрес возврата: код и state в строке запроса");
+    built = BuildCallback(reply_url, sizeof(reply_url), "nintendo://account.nx.sys", "CODE", nullptr);
+    check(built == 35 && std::strcmp(reply_url, "nintendo://account.nx.sys?code=CODE") == 0, "адрес возврата без state");
+    const char *code43 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq";
+    built = BuildCallback(reply_url, sizeof(reply_url), "nintendo://account.nx.sys", code43, "");
+    check(built == 74 && std::strcmp(reply_url + 31, code43) == 0 && std::strchr(reply_url, '#') == nullptr, "код сервера из 43 знаков помещается, фрагмента в адресе нет");
+    check(BuildCallback(reply_url, sizeof(reply_url), "nintendo://account.nx.sys?x", "CODE", nullptr) == 0 && reply_url[0] == '\0', "адрес возврата со строкой запроса не годится");
+    check(BuildCallback(reply_url, sizeof(reply_url), "nintendo://account.nx.sys#f", "CODE", nullptr) == 0, "адрес возврата с фрагментом не годится");
+    check(BuildCallback(reply_url, sizeof(reply_url), "nintendo://account.nx.sys", "", nullptr) == 0, "без кода адрес не строится");
+    check(BuildCallback(reply_url, sizeof(reply_url), "nintendo://account.nx.sys", "CODE", "a&b") == 0, "state с амперсандом не годится");
+    check(BuildCallback(reply_url, sizeof(reply_url), "nintendo://account.nx.sys", "CODE", "a#b") == 0, "state с решёткой не годится");
+    check(BuildCallback(reply_url, sizeof(reply_url), nullptr, "CODE", nullptr) == 0, "без адреса возврата 0");
+    built = BuildCallback(reply_url, 35, "nintendo://account.nx.sys", "CODE", nullptr);
     check(built == 0 && reply_url[0] == '\0', "адрес возврата не помещается: 0 и пустой буфер");
+    built = BuildCallback(reply_url, 36, "nintendo://account.nx.sys", "CODE", nullptr);
+    check(built == 35, "адрес возврата помещается ровно");
 }
 
 int main() {
