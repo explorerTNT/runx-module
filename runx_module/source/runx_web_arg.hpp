@@ -608,7 +608,7 @@ inline bool HasScheme(const uint8_t *text, size_t length, const char *name) {
     return index + 3 <= length && text[index] == ':' && text[index + 1] == '/' && text[index + 2] == '/';
 }
 
-/* Вид апплета «вход в аккаунт»: браузер привязки, адрес возврата с параметрами запроса. */
+/* Вид апплета «вход в аккаунт»: браузер привязки, адрес возврата с результатом входа во фрагменте. */
 constexpr uint32_t AppletKindLogin = 2;
 
 /* Запись адреса возврата (CallbackUrl, открытое описание): адрес схемы nintendo, к которому уходит страница
@@ -618,6 +618,15 @@ constexpr size_t CallbackTextMax        = 0x400;
 
 /* Наибольшая длина значения параметра строки запроса, которое переносится в ответ привязки. */
 constexpr size_t QueryValueTextMax = 512;
+
+/* Наибольшая длина описания строки запроса адреса для журнала. */
+constexpr size_t QueryDescriptionMax = 512;
+
+/* Результат входа лежит во фрагменте адреса возврата, после знака решётка (открытый пример адреса
+   возврата того же сервера аккаунтов): session_state, если он был в адресе страницы, session_token_code
+   и state. В строке запроса адреса возврата (после знака вопроса) процесс аккаунтов результат не находит
+   и отвергает ответ локально, ошибкой 2124-3122, до обращения к серверу (проверки 0.2.17 и 0.2.18). */
+constexpr const char *SessionStateName = "session_state";
 
 /* Копирует из адреса страницы значение параметра строки запроса в том виде, в каком оно записано в адресе.
        Параметры идут после «?» и разделяются «&»; имя и значение разделяет «=»; фрагмент после «#» в строку
@@ -672,6 +681,157 @@ inline size_t CopyQueryParameter(const uint8_t *text, size_t size, const char *n
         return value_length;
     }
     return 0;
+}
+
+/* Добавляет текст к строке в буфере. Возвращает false, если текст не помещается целиком: строка остаётся
+   завершённой нулём на том месте, где он начался. */
+inline bool AppendText(char *out, size_t out_size, size_t &used, const char *text) {
+    size_t length = 0;
+    while (text[length] != '\0') {
+        length++;
+    }
+    if (used + length + 1 > out_size) {
+        out[used] = '\0';
+        return false;
+    }
+    for (size_t index = 0; index < length; index++) {
+        out[used + index] = text[index];
+    }
+    used += length;
+    out[used] = '\0';
+    return true;
+}
+
+/* Добавляет неотрицательное число в десятичной записи; при нехватке места строка не меняется. */
+inline bool AppendNumber(char *out, size_t out_size, size_t &used, size_t number) {
+    char digits[20];
+    size_t count = 0;
+    do {
+        digits[count++] = static_cast<char>('0' + number % 10);
+        number /= 10;
+    } while (number != 0);
+
+    if (used + count + 1 > out_size) {
+        out[used] = '\0';
+        return false;
+    }
+    while (count != 0) {
+        out[used++] = digits[--count];
+    }
+    out[used] = '\0';
+    return true;
+}
+
+/* Описывает строку запроса адреса для журнала: имена параметров и длины значений, сами значения
+   не пишутся (в них идентификаторы запроса консоли). Фрагмент после решётки в строку запроса не входит.
+   Возвращает число описанных параметров; первый параметр, не поместившийся в буфер, и остальные
+   заменяются многоточием. */
+inline size_t DescribeQueryParameters(const uint8_t *text, size_t size, char *out, size_t out_size) {
+    if (out == nullptr || out_size == 0) {
+        return 0;
+    }
+    out[0] = '\0';
+    if (text == nullptr) {
+        return 0;
+    }
+
+    const size_t length = TextLength(text, size);
+    size_t position = 0;
+    while (position < length && text[position] != '?') {
+        position++;
+    }
+    if (position == length) {
+        return 0;
+    }
+
+    size_t used = 0;
+    size_t count = 0;
+    while (position < length && text[position] != '#') {
+        const size_t start = position + 1;
+        size_t end = start;
+        while (end < length && text[end] != '&' && text[end] != '#') {
+            end++;
+        }
+        size_t separator = start;
+        while (separator < end && text[separator] != '=') {
+            separator++;
+        }
+
+        const size_t entry_start = used;
+        const size_t name_end = separator < end ? separator : end;
+        char name[48];
+        size_t name_length = 0;
+        for (size_t index = start; index < name_end && name_length + 1 < sizeof(name); index++) {
+            const char symbol = static_cast<char>(text[index]);
+            const bool plain = (symbol >= 'a' && symbol <= 'z') || (symbol >= 'A' && symbol <= 'Z')
+                               || (symbol >= '0' && symbol <= '9') || symbol == '_' || symbol == '-' || symbol == '.';
+            name[name_length++] = plain ? symbol : '?';
+        }
+        name[name_length] = '\0';
+
+        const bool has_value = separator < end;
+        const size_t value_length = has_value ? end - separator - 1 : 0;
+        const bool fits = (used == 0 || AppendText(out, out_size, used, ", "))
+                          && AppendText(out, out_size, used, name)
+                          && AppendText(out, out_size, used, has_value ? " (" : " (без значения")
+                          && (!has_value || AppendNumber(out, out_size, used, value_length))
+                          && AppendText(out, out_size, used, ")");
+        if (!fits) {
+            out[entry_start] = '\0';
+            used             = entry_start;
+            AppendText(out, out_size, used, "...");
+            break;
+        }
+        count++;
+        position = end;
+    }
+    return count;
+}
+
+/* Собирает адрес возврата с результатом входа: адрес возврата, решётка, во фрагменте session_state
+   (если задан), session_token_code и state (если задан). Возвращает число знаков адреса без нуля; 0, если
+   код не задан, в адресе возврата уже есть запрос или фрагмент, в параметрах встречается разделитель
+   либо адрес не помещается в буфер (тогда буфер пуст). */
+inline size_t BuildCallbackFragment(char *out, size_t out_size, const char *callback, const char *session_state,
+                                    const char *code, const char *state) {
+    if (out == nullptr || out_size == 0) {
+        return 0;
+    }
+    out[0] = '\0';
+    if (callback == nullptr || code == nullptr || code[0] == '\0') {
+        return 0;
+    }
+    for (const char *symbol = callback; *symbol != '\0'; symbol++) {
+        if (*symbol == '?' || *symbol == '#') {
+            return 0;
+        }
+    }
+    /* Значения перенесены из строки запроса адреса страницы и разделителей не содержат; проверка на случай
+       иного источника. */
+    const char *const carried[] = {session_state, state};
+    for (const char *value : carried) {
+        for (const char *symbol = value; symbol != nullptr && *symbol != '\0'; symbol++) {
+            if (*symbol == '&' || *symbol == '#') {
+                return 0;
+            }
+        }
+    }
+
+    const bool with_session_state = session_state != nullptr && session_state[0] != '\0';
+    const bool with_state = state != nullptr && state[0] != '\0';
+    size_t used = 0;
+    const bool fits = AppendText(out, out_size, used, callback)
+                      && AppendText(out, out_size, used, "#")
+                      && (!with_session_state
+                          || (AppendText(out, out_size, used, SessionStateName) && AppendText(out, out_size, used, "=")
+                              && AppendText(out, out_size, used, session_state) && AppendText(out, out_size, used, "&")))
+                      && AppendText(out, out_size, used, "session_token_code=") && AppendText(out, out_size, used, code)
+                      && (!with_state || (AppendText(out, out_size, used, "&state=") && AppendText(out, out_size, used, state)));
+    if (!fits) {
+        out[0] = '\0';
+        return 0;
+    }
+    return used;
 }
 
 /* Причина выхода «последний адрес»: страница ушла на адрес возврата, в адресе лежит результат входа

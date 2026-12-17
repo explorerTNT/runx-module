@@ -364,6 +364,46 @@ static void TestQueryParameter() {
     check(!HasScheme(https, std::strlen("https://example.test/"), "nintendo") && !HasScheme(https, std::strlen("https://example.test/"), "http"), "чужая схема и имя без разделителя не распознаны");
     const uint8_t cut[] = "nintendo:/x";
     check(!HasScheme(cut, std::strlen("nintendo:/x"), "nintendo") && !HasScheme(nullptr, 9, "nintendo"), "обрезанный разделитель и пустой указатель не распознаны");
+
+    /* Имена параметров строки запроса и длины значений: описание для журнала без самих значений. */
+    const char *page = "https://accounts.nintendo.com/connect/1.0.0/authorize?client_id=cid&redirect_uri=nintendo%3A%2F%2Faccount.nx.sys&response_type=session_token_code&scope=nx&state=State-1&session_state=Session-1#frag";
+    char description[QueryDescriptionMax];
+    size_t count = DescribeQueryParameters(reinterpret_cast<const uint8_t *>(page), std::strlen(page), description, sizeof(description));
+    check(count == 6 && std::strcmp(description, "client_id (3), redirect_uri (31), response_type (18), scope (2), state (7), session_state (9)") == 0, "имена параметров и длины значений без значений, фрагмент не входит");
+    check(DescribeQueryParameters(reinterpret_cast<const uint8_t *>("https://a.b/c"), 14, description, sizeof(description)) == 0 && description[0] == '\0', "адрес без строки запроса");
+    check(DescribeQueryParameters(reinterpret_cast<const uint8_t *>("https://a.b/c?x&y=1#z"), 21, description, sizeof(description)) == 2 && std::strcmp(description, "x (без значения), y (1)") == 0, "параметр без значения");
+    check(DescribeQueryParameters(reinterpret_cast<const uint8_t *>("https://a.b/c?a=1#z=2"), 21, description, sizeof(description)) == 1 && std::strcmp(description, "a (1)") == 0, "фрагмент в строку запроса не входит");
+    check(DescribeQueryParameters(reinterpret_cast<const uint8_t *>("https://a.b/c?%zz=1"), 19, description, sizeof(description)) == 1 && std::strcmp(description, "?zz (1)") == 0, "нечитаемые знаки имени заменены");
+    check(DescribeQueryParameters(nullptr, 0, description, sizeof(description)) == 0 && description[0] == '\0', "нет адреса");
+    check(DescribeQueryParameters(reinterpret_cast<const uint8_t *>(page), std::strlen(page), nullptr, 0) == 0, "нет буфера");
+    char tiny[10];
+    count = DescribeQueryParameters(reinterpret_cast<const uint8_t *>(page), std::strlen(page), tiny, sizeof(tiny));
+    check(count == 0 && std::strcmp(tiny, "...") == 0, "параметр, не поместившийся в буфер, заменён многоточием");
+    char narrow[40];
+    count = DescribeQueryParameters(reinterpret_cast<const uint8_t *>(page), std::strlen(page), narrow, sizeof(narrow));
+    check(count == 2 && std::strcmp(narrow, "client_id (3), redirect_uri (31)...") == 0, "не поместившийся параметр обрывает список");
+
+    /* Адрес возврата: результат входа во фрагменте адреса, после решётки. */
+    char state[QueryValueTextMax];
+    char session_state[QueryValueTextMax];
+    check(CopyQueryParameter(reinterpret_cast<const uint8_t *>(page), std::strlen(page), "state", state, sizeof(state)) == 7, "state для адреса возврата");
+    check(CopyQueryParameter(reinterpret_cast<const uint8_t *>(page), std::strlen(page), SessionStateName, session_state, sizeof(session_state)) == 9, "session_state для адреса возврата");
+    char reply_url[CommonReplyUrlSize];
+    const char *expected = "nintendo://account.nx.sys#session_state=Session-1&session_token_code=CODE&state=State-1";
+    size_t built = BuildCallbackFragment(reply_url, sizeof(reply_url), "nintendo://account.nx.sys", session_state, "CODE", state);
+    check(built == std::strlen(expected) && std::strcmp(reply_url, expected) == 0, "адрес возврата: результат входа во фрагменте после решётки");
+    built = BuildCallbackFragment(reply_url, sizeof(reply_url), "nintendo://account.nx.sys", nullptr, "CODE", nullptr);
+    check(built == 49 && std::strcmp(reply_url, "nintendo://account.nx.sys#session_token_code=CODE") == 0, "адрес возврата без необязательных параметров");
+    built = BuildCallbackFragment(reply_url, sizeof(reply_url), "nintendo://account.nx.sys", "", std::string(768, 'a').c_str(), "");
+    check(built == 813 && std::strchr(reply_url, '?') == nullptr && std::strchr(reply_url, '#') == reply_url + 25, "код предельной длины помещается, строки запроса в адресе нет");
+    check(BuildCallbackFragment(reply_url, sizeof(reply_url), "nintendo://account.nx.sys?x", nullptr, "CODE", nullptr) == 0 && reply_url[0] == '\0', "адрес возврата со строкой запроса не годится");
+    check(BuildCallbackFragment(reply_url, sizeof(reply_url), "nintendo://account.nx.sys#f", nullptr, "CODE", nullptr) == 0, "адрес возврата с фрагментом не годится");
+    check(BuildCallbackFragment(reply_url, sizeof(reply_url), "nintendo://account.nx.sys", nullptr, "", nullptr) == 0, "без кода адрес не строится");
+    check(BuildCallbackFragment(reply_url, sizeof(reply_url), "nintendo://account.nx.sys", nullptr, "CODE", "a&b") == 0, "state с разделителем не годится");
+    check(BuildCallbackFragment(reply_url, sizeof(reply_url), "nintendo://account.nx.sys", "a#b", "CODE", nullptr) == 0, "session_state с разделителем не годится");
+    check(BuildCallbackFragment(reply_url, sizeof(reply_url), nullptr, nullptr, "CODE", nullptr) == 0, "без адреса возврата 0");
+    built = BuildCallbackFragment(reply_url, 48, "nintendo://account.nx.sys", nullptr, "CODE", nullptr);
+    check(built == 0 && reply_url[0] == '\0', "адрес возврата не помещается: 0 и пустой буфер");
 }
 
 int main() {

@@ -148,11 +148,12 @@ namespace {
 
     /* Привязка по коду: вид апплета остаётся «вход в аккаунт», страница не открывается, и когда апплет
        передаёт блок ответа, модуль подменяет его структурой с причиной выхода «последний адрес» и адресом
-       возврата с кодом привязки. Адрес возврата и параметр state берутся из данных запуска при их чтении.
-       Сбрасывается на каждом новом запуске апплета. */
+       возврата с кодом привязки во фрагменте адреса. Адрес возврата и параметры state и session_state
+       берутся из данных запуска при их чтении. Сбрасывается на каждом новом запуске апплета. */
     bool g_link_reply_allowed = false;
     char g_link_callback[runx::web_arg::CallbackTextMax];
     char g_link_state[runx::web_arg::QueryValueTextMax];
+    char g_link_session_state[runx::web_arg::QueryValueTextMax];
 
     bool IsHttpsTemplate(const char *template_text) {
         return template_text != nullptr && std::strncmp(template_text, "https://", 8) == 0;
@@ -325,7 +326,8 @@ namespace {
         R_SUCCEED();
     }
 
-    /* Запоминает для ответа привязки по коду адрес возврата (запись 0x3) и параметр state из адреса страницы. */
+    /* Запоминает для ответа привязки по коду адрес возврата (запись 0x3) и параметры state и session_state
+       из адреса страницы. */
     void CaptureLinkReplyParameters(u64 program_id, uint8_t *data, size_t size, const runx::web_arg::Block &block) {
         const auto pid = static_cast<unsigned long>(program_id);
 
@@ -343,40 +345,41 @@ namespace {
         }
 
         g_link_state[0] = '\0';
+        g_link_session_state[0] = '\0';
         const runx::web_arg::Entry *url = runx::web_arg::FindUrlEntry(block);
         if (url != nullptr && url->offset < size) {
             runx::web_arg::CopyQueryParameter(data + url->offset, url->size, "state", g_link_state, sizeof(g_link_state));
+            runx::web_arg::CopyQueryParameter(data + url->offset, url->size, runx::web_arg::SessionStateName, g_link_session_state, sizeof(g_link_session_state));
         }
 
         g_link_reply_allowed = true;
-        ams::runx::LogLine("Процесс %016lx: привязка по коду включена для этого запуска: ответ апплета заменится успешным адресом возврата. Параметр state %s",
-                           pid, g_link_state[0] != '\0' ? "перенесён из адреса страницы" : "в адресе страницы отсутствует");
+        ams::runx::LogLine("Процесс %016lx: привязка по коду включена для этого запуска: ответ апплета заменится успешным адресом возврата. Параметр state %s, параметр session_state %s",
+                           pid,
+                           g_link_state[0] != '\0' ? "перенесён из адреса страницы" : "в адресе страницы отсутствует",
+                           g_link_session_state[0] != '\0' ? "перенесён из адреса страницы" : "в адресе страницы отсутствует");
     }
 
-    /* Собирает ответ привязки по коду: причина выхода «последний адрес» и адрес возврата с параметрами
-       session_token_code (код привязки) и state. Их содержимое в журнал не пишется. */
+    /* Собирает ответ привязки по коду: причина выхода «последний адрес» и адрес возврата, во фрагменте
+       которого параметры session_token_code (код привязки), state и session_state. Их содержимое в журнал
+       не пишется. */
     Result SubstituteLinkReply(u64 program_id, ::Service *out_replacement) {
         const auto pid = static_cast<unsigned long>(program_id);
 
         static char url[runx::web_arg::CommonReplyUrlSize];
-        size_t used = util::Strlcpy(url, g_link_callback, sizeof(url));
-        used += static_cast<size_t>(util::SNPrintf(url + used, sizeof(url) - used, "?session_token_code=%s", runx::link_code::g_link_code.text));
-        if (used >= sizeof(url)) {
-            ams::runx::LogLine("Процесс %016lx: адрес возврата с кодом привязки не помещается в структуру ответа", pid);
+        const size_t used = runx::web_arg::BuildCallbackFragment(url, sizeof(url), g_link_callback, g_link_session_state,
+                                                                 runx::link_code::g_link_code.text, g_link_state);
+        if (used == 0) {
+            ams::runx::LogLine("Процесс %016lx: адрес возврата с кодом привязки не собран: адрес возврата, код или параметры не годятся либо не помещаются в структуру ответа",
+                               pid);
             return runx::ResultAppletReplyNotRecognized();
-        }
-        if (g_link_state[0] != '\0') {
-            used += static_cast<size_t>(util::SNPrintf(url + used, sizeof(url) - used, "&state=%s", g_link_state));
-            if (used >= sizeof(url)) {
-                ams::runx::LogLine("Процесс %016lx: адрес возврата с параметром state не помещается в структуру ответа", pid);
-                return runx::ResultAppletReplyNotRecognized();
-            }
         }
 
         runx::web_arg::BuildCommonReply(g_common_reply, sizeof(g_common_reply), runx::web_arg::ExitReasonLastUrl,
                                         reinterpret_cast<const uint8_t *>(url), used + 1);
-        ams::runx::LogLine("Процесс %016lx: ответ привязки по коду собран: причина выхода «последний адрес», адрес возврата %u знаков со схемой nintendo, параметры session_token_code и state",
-                           pid, static_cast<unsigned>(used));
+        ams::runx::LogLine("Процесс %016lx: ответ привязки по коду собран: причина выхода «последний адрес», адрес возврата %u знаков со схемой nintendo, во фрагменте адреса параметры session_token_code%s%s",
+                           pid, static_cast<unsigned>(used),
+                           g_link_session_state[0] != '\0' ? ", session_state" : "",
+                           g_link_state[0] != '\0' ? ", state" : "");
         R_RETURN(WriteReplyStorage(pid, out_replacement));
     }
 
@@ -393,8 +396,20 @@ namespace {
         const runx::web_arg::ReplaceReport report = runx::web_arg::ReplacePageAddress(data, size, block, ResolvePage, nullptr);
 
         char address[runx::web_arg::AddressTextMax];
+        char parameters[runx::web_arg::QueryDescriptionMax];
+        char parameter_note[runx::web_arg::QueryDescriptionMax + 96];
         const runx::web_arg::Entry *entry = runx::web_arg::FindUrlEntry(block);
         runx::web_arg::CopyAddressHead(entry != nullptr ? data + entry->offset : nullptr, entry != nullptr ? entry->size : 0, address, sizeof(address));
+        /* Имена параметров и длины значений: по ним видно, какими параметрами консоль запрашивает вход.
+           Сами значения (идентификаторы запроса консоли) остаются за пределами журнала. */
+        const size_t parameter_count = runx::web_arg::DescribeQueryParameters(entry != nullptr ? data + entry->offset : nullptr,
+                                                                              entry != nullptr ? entry->size : 0, parameters, sizeof(parameters));
+        ams::runx::LogLine("Процесс %016lx, строка запроса адреса страницы: %s",
+                           pid,
+                           parameters[0] != '\0'
+                               ? (util::SNPrintf(parameter_note, sizeof(parameter_note), "параметров %u (имена и длины значений, значения не записываются): %s",
+                                                 static_cast<unsigned>(parameter_count), parameters), parameter_note)
+                               : "нет");
         const auto old_length = static_cast<unsigned>(report.old_length);
         const auto capacity = static_cast<unsigned>(report.capacity);
 
@@ -981,8 +996,9 @@ Result AppletProxiesServiceImpl::OpenLibraryAppletProxy(const ams::sf::ClientPro
 
     /* Новый запуск апплета: ответ его предыдущего запуска больше не ждёт преобразования. */
     g_reply_needs_conversion = false;
-    g_link_reply_allowed     = false;
-    g_link_state[0]          = '\0';
+    g_link_reply_allowed        = false;
+    g_link_state[0]             = '\0';
+    g_link_session_state[0]     = '\0';
 
     ams::runx::LogLine("Процесс %016lx: открыт прокси библиотечного апплета, номер объекта у настоящей службы %u, данные запуска разбираются для журнала",
                        pid, static_cast<unsigned>(::serviceGetObjectId(std::addressof(proxy))));
