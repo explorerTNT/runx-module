@@ -1,0 +1,60 @@
+# runx_module
+
+**English** | [По-русски](README.md)
+
+This is a short English summary of [README.md](README.md). The Russian README is the full description and prevails if the two differ.
+
+**Status as of 19 December 2026: prototype, work in progress, no real game sessions.** The module is not ready for playing through RunX. Only two things have been verified on a real console: the console connecting to the RunX server and linking a RunX account to a console profile. No game has been played through RunX yet. There is no public RunX service: during development each contributor runs their own RunX server, and the console talks only to that server. Install the module only if you develop it.
+
+RunX Network is an independent community project ([main repository](https://github.com/explorerTNT/RunX)). It is not a Nintendo product and is not affiliated with Nintendo Co., Ltd.
+
+## What the module does
+
+A system module for a Nintendo Switch running [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere). When enabled, it intercepts the console's TLS services (`ssl` and `ssl:s`) for the processes on its list and decides for every server name a process passes to the TLS service:
+
+| Decision | Condition | What happens |
+|---|---|---|
+| Replace | The name matches a rule from `hosts.txt` | The TLS service receives the RunX server name. The console verifies the real public RunX certificate itself |
+| Block | The name was not replaced and ends with a Nintendo domain | The request is not passed to the service, no connection is made, the process gets an error |
+| Pass | Other names | The request goes to the service unchanged |
+
+For the account linking browser the module can also, behind a flag, replace the server name in the page address and hand a link code to the console as the browser's result.
+
+## What the module does not do
+
+- It does not disable certificate verification or change its settings.
+- It does not install or substitute certificate authorities.
+- It does not record traffic.
+- It does not use Nintendo keys, certificates or data.
+- It does not modify the console system software.
+- It does not see traffic that bypasses the TLS services (games with their own TLS implementation, for example Splatoon 3).
+
+## Safety
+
+- The module is off by default. It is enabled only by the lease file `enable.txt`, and only for as many boots as written in it.
+- It cannot damage emuNAND or sysNAND: it writes only its own log and the lease file to the SD card. The worst a failure does is a hang of the current boot, which a reboot fixes.
+- It must not be installed next to other modules that intercept `ssl` or `ssl:s`, including network_mitm: identical lines in the `mitm.lst` files of two modules break the boot.
+- How to disable it and what to do on failure: see the Russian README, section «Если что-то пошло не так».
+
+## Build
+
+Needs devkitPro (`devkitA64` and the `switch-dev` package), `libnx` from the master branch, `switch-libjpeg-turbo`, `git`, `make`, `zip`, `openssl` and `xxd`. The first build takes about ten minutes.
+
+```bash
+git submodule update --init --recursive
+DEVKITPRO=/opt/devkitpro DEVKITA64=/opt/devkitpro/devkitA64 make -j8
+```
+
+The result is in `out/sd/atmosphere/contents/4200000000005258/`. Installation and configuration are described in the Russian README.
+
+## Contributing
+
+The project is volunteer-run. You may write in Russian or in English. Only the project owner can check the module on a real console. Tasks for the module carry the `switch-module` label in the [main repository](https://github.com/explorerTNT/RunX/labels/switch-module). During development there is no support for installing the module on a console.
+
+## Legal note
+
+The full review dated 19 December 2026 is in the Russian README, section «Юридические блокеры». Summary: under paragraph 2 of Article 1299 of the Civil Code of the Russian Federation the project's interpretation is that the module does not fall under the ban. It disables no technical protection measure: signature checks, encryption and the console's certificate verification stay in force, and the module only routes the console's connections to an independent server. Paragraph 108 of the Plenum of the Supreme Court of the Russian Federation No. 10 of 23 April 2019 says the ban does not cover technologies originally developed and distributed for purposes unrelated to circumvention. This is an interpretation, not a court-tested conclusion, and no lawyer has reviewed it.
+
+## Origin and licence
+
+The module is based on [network_mitm](https://github.com/nookingtons/network_mitm) by nookingtons. Licence: GPL-2.0, see [LICENSE](LICENSE). Copyright notices of the original authors are preserved.
