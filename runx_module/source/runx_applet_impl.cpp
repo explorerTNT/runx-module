@@ -359,7 +359,9 @@ namespace {
         const auto pid = static_cast<unsigned long>(program_id);
 
         static char url[runx::web_arg::CommonReplyUrlSize];
-        const size_t used = runx::web_arg::BuildCallback(url, sizeof(url), g_link_callback, runx::link_code::g_link_code.text, g_link_state);
+        /* Код читается снимком: поток перечитывания может заменить его в этот момент. */
+        const runx::link_code::Code code = runx::link_code::Snapshot();
+        const size_t used = runx::web_arg::BuildCallback(url, sizeof(url), g_link_callback, code.text, g_link_state);
         if (used == 0) {
             ams::runx::LogLine("Процесс %016lx: адрес возврата с кодом привязки не собран: адрес возврата, код или параметры не годятся либо не помещаются в структуру ответа",
                                pid);
@@ -414,7 +416,7 @@ namespace {
                                    static_cast<unsigned>(capacity > report.new_length + 1 ? capacity - report.new_length - 1 : 0));
 
                 /* Привязка по коду действует для запуска вида «вход в аккаунт», только когда код задан. */
-                if (runx::link_code::g_link_code.present && block.kind == runx::web_arg::AppletKindLogin) {
+                if (runx::link_code::IsPresent() && block.kind == runx::web_arg::AppletKindLogin) {
                     CaptureLinkReplyParameters(program_id, data, size, block);
                 }
                 break;
@@ -751,7 +753,7 @@ Result LibraryAppletSelfAccessorImpl::PushOutData() {
         R_RETURN(sm::mitm::ResultShouldForwardToSession());
     }
 
-    const bool link_reply = g_link_reply_allowed && runx::link_code::g_link_code.present;
+    const bool link_reply = g_link_reply_allowed && runx::link_code::IsPresent();
     if (!g_reply_needs_conversion && !link_reply) {
         ams::runx::LogLine("Процесс %016lx: апплет передаёт блок ответа %u собственным доступом, ответ не заменяется. Запрос передан настоящей службе без обработки",
                            pid, static_cast<unsigned>(storage_id));
