@@ -47,6 +47,10 @@ DEVKITPRO=/opt/devkitpro DEVKITA64=/opt/devkitpro/devkitA64 make -j8
 
 The result is in `out/sd/atmosphere/contents/4200000000005258/`. Installation and configuration are described in the Russian README.
 
+## Account linking: the RunX Link app
+
+The linking window of the console cannot show a RunX page, so the account is linked by a code. A homebrew app, **RunX Link** (`runx-link/`, in this repository), puts that code on the card without a computer: the user signs in or registers with the system keyboard, the app sends the nickname and password to the RunX server over HTTPS with full certificate verification, receives a link code and writes it to the module's file. The module (build 0.2.21 and later) picks the file up within two seconds, no reboot. Then the user presses "Sign in and link" in the console settings and the console creates the profile. The app has not been run on a real console yet. Details in `docs/runx-link.md` (in Russian).
+
 ## Contributing
 
 The project is volunteer-run. You may write in Russian or in English. Only the project owner can check the module on a real console. Tasks for the module carry the `switch-module` label in the [main repository](https://github.com/explorerTNT/RunX/labels/switch-module). During development there is no support for installing the module on a console.
