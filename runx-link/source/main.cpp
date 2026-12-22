@@ -73,17 +73,20 @@ namespace {
 }
 
 int main() {
-    romfsInit();
+    const Result romfs = romfsInit();
     const auto regular = ReadFile("romfs:/font/NotoSans-Regular.ttf");
     const auto bold    = ReadFile("romfs:/font/NotoSans-Bold.ttf");
-    runx::ui::Fonts fonts;
-    const bool fonts_ok = fonts.Load(regular.data(), regular.size(), bold.data(), bold.size());
+
+    /* Кэш глифов и состояние программы велики для стека главного потока: они живут в куче. */
+    const auto fonts = std::make_unique<runx::ui::Fonts>();
+    const bool fonts_ok = fonts->Load(regular.data(), regular.size(), bold.data(), bold.size());
+    const auto app = std::make_unique<runx::link::App>();
 
     fsdevMountSdmc();
     const Result sockets = socketInitializeDefault();
     const Result ssl     = R_SUCCEEDED(sockets) ? sslInitialize(2) : sockets;
-    timeInitialize();
-    psmInitialize();
+    const Result time    = timeInitialize();
+    const Result power   = psmInitialize();
 
     hidInitializeTouchScreen();
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
@@ -95,12 +98,11 @@ int main() {
                       static_cast<u32>(runx::ui::theme::ScreenHeight), PIXEL_FORMAT_RGBA_8888, 2);
     framebufferMakeLinear(&framebuffer);
 
-    runx::link::App app;
     if (fonts_ok) {
-        app.Start();
+        app->Start();
     }
 
-    while (appletMainLoop() && !app.Finished()) {
+    while (appletMainLoop() && !app->Finished()) {
         padUpdate(&pad);
         const u64 down = padGetButtonsDown(&pad);
 
@@ -117,8 +119,8 @@ int main() {
             touch_y = static_cast<int>(touch.touches[0].y);
         }
 
-        app.Handle(down, touched, touch_x, touch_y);
-        app.Advance(1.0f / 60.0f);
+        app->Handle(down, touched, touch_x, touch_y);
+        app->Advance(1.0f / 60.0f);
 
         u32 stride = 0;
         auto *pixels = static_cast<std::uint32_t *>(framebufferBegin(&framebuffer, &stride));
@@ -128,7 +130,7 @@ int main() {
         hud.clock = ReadClock();
         hud.power = ReadPower();
         if (fonts_ok) {
-            app.Render(canvas, fonts, hud);
+            app->Render(canvas, *fonts, hud);
         } else {
             runx::ui::DrawBackground(canvas);
         }
@@ -136,14 +138,20 @@ int main() {
     }
 
     framebufferClose(&framebuffer);
-    psmExit();
-    timeExit();
+    if (R_SUCCEEDED(power)) {
+        psmExit();
+    }
+    if (R_SUCCEEDED(time)) {
+        timeExit();
+    }
     if (R_SUCCEEDED(sockets) && R_SUCCEEDED(ssl)) {
         sslExit();
     }
     if (R_SUCCEEDED(sockets)) {
         socketExit();
     }
-    romfsExit();
+    if (R_SUCCEEDED(romfs)) {
+        romfsExit();
+    }
     return 0;
 }

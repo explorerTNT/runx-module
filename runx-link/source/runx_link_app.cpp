@@ -184,7 +184,17 @@ namespace runx::link {
         if (m_request_state.load() != 0) {
             return;
         }
-        if (m_nickname.empty() || m_password.empty() || (m_registration && m_repeat.empty())) {
+        /* Неполная форма не отправляется: выделение переходит на первое пустое поле. */
+        if (m_nickname.empty()) {
+            m_focus = 0;
+            return;
+        }
+        if (m_password.empty()) {
+            m_focus = 1;
+            return;
+        }
+        if (m_registration && m_repeat.empty()) {
+            m_focus = 2;
             return;
         }
 
@@ -199,7 +209,12 @@ namespace runx::link {
 
         m_request_state.store(1);
         pthread_t thread{};
-        if (pthread_create(&thread, nullptr, RequestMain, this) != 0) {
+        pthread_attr_t attributes;
+        pthread_attr_init(&attributes);
+        pthread_attr_setstacksize(&attributes, 0x20000);
+        const int created = pthread_create(&thread, &attributes, RequestMain, this);
+        pthread_attr_destroy(&attributes);
+        if (created != 0) {
             m_request_state.store(0);
             m_failure = "Не удалось запустить запрос к серверу.";
             m_focus   = 0;
