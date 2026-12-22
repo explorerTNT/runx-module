@@ -76,6 +76,7 @@ void TestHttp() {
     Check(ParseHttpResponse("HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":\r\n3\r\n123\r\n0\r\n\r\n", status, body), "chunked разобран");
     CheckEqual(body, "{\"a\":123", "тело из кусков");
 
+    Check(ParseHttpResponse("HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n{\"error\":\"bad\"}", status, body) && body == "{\"error\":\"bad\"}", "chunked с уже собранным телом принимается");
     Check(!ParseHttpResponse("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n", status, body), "ответ без конца заголовков отклонён");
     Check(ParseHttpResponse("HTTP/1.0 204 No Content\r\n\r\n", status, body) && status == 204 && body.empty(), "пустое тело без длины");
 }

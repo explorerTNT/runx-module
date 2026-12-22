@@ -191,9 +191,16 @@ namespace runx::link {
             return true;
         }
 
+        /* Раскладывает куски. Если тело уже собранное (начинается не с длины куска), оно берётся целиком:
+           так отвечает посредник, который собрал куски сам. */
         void DecodeChunked(std::string_view body, std::string &out) {
             out.clear();
             std::size_t position = 0;
+            unsigned first_digit = 0;
+            if (position >= body.size() || !HexDigit(body[position], first_digit)) {
+                out.assign(body);
+                return;
+            }
             while (position < body.size()) {
                 std::size_t size = 0;
                 if (!ReadChunkSize(body, position, size) || size == 0 || position + size > body.size()) {
