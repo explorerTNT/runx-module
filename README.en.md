@@ -4,7 +4,7 @@
 
 This is a short English summary of [README.md](README.md). The Russian README is the full description and prevails if the two differ.
 
-**Status as of 19 December 2026: prototype, work in progress, no real game sessions.** The module is not ready for playing through RunX. Only two things have been verified on a real console: the console connecting to the RunX server and linking a RunX account to a console profile. No game has been played through RunX yet. There is no public RunX service: during development each contributor runs their own RunX server, and the console talks only to that server. Install the module only if you develop it.
+**Status as of 23 December 2026: prototype, work in progress, no real game sessions.** The module is not ready for playing through RunX. Verified on a real console: the console connecting to the RunX server, linking a RunX account to a console profile (with a link code and with the RunX Link app), the profile page, friends and membership. No game has been played through RunX yet. There is no public RunX service: during development each contributor runs their own RunX server, and the console talks only to that server. Install the module only if you develop it.
 
 RunX Network is an independent community project ([main repository](https://github.com/explorerTNT/RunX)). It is not a Nintendo product and is not affiliated with Nintendo Co., Ltd.
 
@@ -49,7 +49,18 @@ The result is in `out/sd/atmosphere/contents/4200000000005258/`. Installation an
 
 ## Account linking: the RunX Link app
 
-The linking window of the console cannot show a RunX page, so the account is linked by a code. A homebrew app, **RunX Link** (`runx-link/`, in this repository), puts that code on the card without a computer: the user signs in or registers with the system keyboard, the app sends the nickname and password to the RunX server over HTTPS with full certificate verification, receives a link code and writes it to the module's file. The module (build 0.2.21 and later) picks the file up within two seconds, no reboot. Then the user presses "Sign in and link" in the console settings and the console creates the profile. The app has not been run on a real console yet. Details in `docs/runx-link.md` (in Russian).
+The linking window of the console cannot show a RunX page, so the account is linked by a code. A homebrew app, **RunX Link** (`runx-link/`, in this repository), puts that code on the card without a computer: the user signs in or registers with the system keyboard, the app sends the nickname and password to the RunX server over HTTPS with full certificate verification, receives a link code and writes it to the module's file. The module (build 0.2.21 and later) picks the file up within two seconds, no reboot. Then the user presses "Sign in and link" in the console settings and the console creates the profile. Verified on a real console on 23 December 2026: the whole linking path works, with no error on the screen. Details in `docs/runx-link.md` (in Russian).
+
+## Verified on a real console
+
+By 23 December 2026 (module build 0.2.23, firmware 22.5.0, Atmosphère 1.11.2):
+
+- the console passes the connection test and talks only to the RunX server; the Let's Encrypt certificate is verified the usual way;
+- a RunX account is linked to a console profile with a link code and without a computer through RunX Link; the module picks the code up within two seconds;
+- the profile page opens without a crash; friends and membership are answered by the RunX server;
+- the module log over UDP, and the log file that survives a single failed write to the memory card.
+
+Not working yet: the QR code parameter on the profile page, news (needs a Nintendo key), single sign-on (the console does not accept the server answer), game sessions. For Splatoon 3 the module can replace nothing: the game builds its TLS connections with its own implementation (see "Open questions" in the Russian README).
 
 ## Contributing
 
