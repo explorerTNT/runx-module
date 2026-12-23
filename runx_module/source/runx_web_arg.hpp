@@ -596,6 +596,89 @@ inline ReplaceReport ReplacePageHost(uint8_t *data, size_t size, const Block &bl
     return report;
 }
 
+/* Относится ли знак к тому же классу (буква или цифра), что вид. */
+inline bool IsSameKind(const uint8_t symbol, char kind) {
+    const auto letter = static_cast<char>(symbol);
+    if (kind == 'a') {
+        return (letter >= 'a' && letter <= 'z') || (letter >= 'A' && letter <= 'Z');
+    }
+    return letter >= '0' && letter <= '9';
+}
+
+/* Наибольшее число знаков текста, описываемых картой вида. */
+constexpr size_t ShapeSourceMax = 96;
+
+/* Описывает вид текста без самих значений: ряды латинских букв и цифр схлопываются в «a» и «0» с числом
+   знаков, знаки пунктуации и разделители показываются собой, прочие знаки заменяются на «?».
+   Так видно, с чего начинается адрес (имя, косая черта, знак вопроса) и где стоят разделители.
+   Возвращает false, если текст пуст или не помещается в буфер. */
+inline bool DescribeShape(const uint8_t *text, size_t capacity, char *out, size_t out_size) {
+    if (out == nullptr || out_size == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    if (text == nullptr || capacity == 0) {
+        return false;
+    }
+
+    size_t length = 0;
+    while (length < capacity && text[length] != 0 && length < ShapeSourceMax) {
+        length++;
+    }
+    if (length == 0) {
+        return false;
+    }
+
+    size_t used = 0;
+    size_t index = 0;
+    while (index < length) {
+        const char symbol = static_cast<char>(text[index]);
+        char kind;
+        if ((symbol >= 'a' && symbol <= 'z') || (symbol >= 'A' && symbol <= 'Z')) {
+            kind = 'a';
+        } else if (symbol >= '0' && symbol <= '9') {
+            kind = '0';
+        } else if (symbol >= 0x20 && symbol < 0x7F) {
+            kind = symbol == '%' || symbol == ' ' ? '?' : symbol;
+        } else {
+            kind = '?';
+        }
+
+        size_t run = 1;
+        if (kind == 'a' || kind == '0') {
+            while (index + run < length && IsSameKind(text[index + run], kind)) {
+                run++;
+            }
+        }
+
+        /* Знак вида, а для букв и цифр число знаков ряда (длина 1 не пишется).
+           Под нулевой терминатор всегда остаётся место. */
+        if (used + 2 > out_size) {
+            out[used] = '\0';
+            return false;
+        }
+        out[used++] = kind;
+        if ((kind == 'a' || kind == '0') && run > 1) {
+            char digits[10];
+            size_t count = 0;
+            for (size_t value = run; value > 0; value /= 10) {
+                digits[count++] = static_cast<char>('0' + value % 10);
+            }
+            for (size_t digit = count; digit > 0; digit--) {
+                if (used + 2 > out_size) {
+                    out[used] = '\0';
+                    return false;
+                }
+                out[used++] = digits[digit - 1];
+            }
+        }
+        index += run;
+    }
+
+    out[used] = '\0';
+    return true;
+}
+
 /* Копирует начало адреса до знака вопроса: параметры запроса в журнал не попадают.
    Возвращает число скопированных знаков, 0, если адрес пуст. */
 inline size_t CopyAddressHead(const uint8_t *text, size_t capacity, char *out, size_t out_size) {

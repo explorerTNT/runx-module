@@ -381,6 +381,14 @@ namespace {
         const auto pid = static_cast<unsigned long>(program_id);
         char host[runx::web_arg::HostTextMax];
         if (!runx::web_arg::CopyHost(data, size, block, host, sizeof(host))) {
+            /* Адрес в записи есть, но имени сервера из него не получить: описывается вид текста, без значений. */
+            const runx::web_arg::Entry *page = runx::web_arg::FindPageEntry(block);
+            char shape[256];
+            if (page != nullptr && page->offset <= size && size - page->offset >= page->size
+                && runx::web_arg::DescribeShape(data + page->offset, page->size, shape, sizeof(shape))) {
+                ams::runx::LogLine("Процесс %016lx, адрес страницы не разобран: запись типа 0x%x размером %u знаков, вид текста: %s",
+                                   pid, static_cast<unsigned>(page->type), static_cast<unsigned>(page->size), shape);
+            }
             return;
         }
 

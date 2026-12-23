@@ -41,8 +41,12 @@ constexpr size_t LogNoteLengthMax = 640;
    не мог отдать лог, и прочитать его удавалось только после перезагрузки. */
 class LogFile {
     private:
+        /* После стольких неудач записи подряд файловый лог выключается до конца работы модуля. */
+        static constexpr size_t FailureLimit = 12;
+
         s64 m_offset = 0;
         bool m_is_enabled = false;
+        size_t m_failures = 0; /* Неудачи записи подряд. */
         char m_path[LogPathLengthMax]{};
         char m_rotated_path[LogPathLengthMax]{};
     public:
@@ -65,8 +69,7 @@ class LogFile {
 
             m_is_enabled = true;
 
-            /* Записи нового запуска отделяются от предыдущих пустой строкой. Если их записать не удалось,
-               файловый лог выключается этой же записью. */
+            /* Записи нового запуска отделяются от предыдущих пустой строкой. Неудача этой записи считается первой в ряду. */
             if (m_offset > 0) {
                 AMS_UNUSED(this->Write("\n", 1));
             }
@@ -83,7 +86,9 @@ class LogFile {
             return m_is_enabled;
         }
 
-        /* Дописывает данные одним обращением к файлу. Вызывается только потоком журнала. */
+        /* Дописывает данные одним обращением к файлу. Вызывается только потоком журнала.
+           Разовая неудача (карта занята записью другой программы или чтением файла) журнал
+           не выключает: запись продолжается со следующим пакетом. Выключает только ряд неудач подряд. */
         Result Write(const void *data, size_t size) {
             if (!m_is_enabled) {
                 R_SUCCEED();
@@ -91,7 +96,11 @@ class LogFile {
 
             const Result result = this->WriteData(data, size);
             if (R_FAILED(result)) {
-                m_is_enabled = false;
+                if (++m_failures >= FailureLimit) {
+                    m_is_enabled = false;
+                }
+            } else {
+                m_failures = 0;
             }
             R_RETURN(result);
         }
@@ -302,6 +311,7 @@ constinit os::ThreadType g_log_thread;
 char g_log_batch[LogBatchSize + LogBuffer::RecordLengthMax];
 
 void OutputBatch(const char *data, size_t size);
+void PrintToDebug(const char *data, size_t size);
 
 /* Форматирует строку лога: время с момента запуска консоли в миллисекундах, текст и перевод строки.
    Длинная строка обрезается так, чтобы перевод строки поместился: каждая запись в буфере заканчивается им. */
@@ -333,6 +343,10 @@ size_t FormatLogLine(char *line, size_t line_size, const char *format, ...) {
     return length;
 }
 
+/* Принадлежит потоку журнала: true, пока строка от имени потока выводится. Строка о неудаче записи
+   не должна порождать новую попытку записи и новую строку о неудаче. */
+bool g_in_thread_line = false;
+
 /* Строка от имени потока журнала: идёт в вывод напрямую, минуя буфер, чтобы не зависеть от свободного места в нём. */
 void LogThreadLine(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -344,7 +358,15 @@ void LogThreadLine(const char *format, ...) {
     const size_t length = FormatLogLineV(line, sizeof(line), format, vl);
     va_end(vl);
 
+    if (g_in_thread_line) {
+        /* Строка о строке: только в системный канал отладки, по UDP она уже не нужна. */
+        PrintToDebug(line, length);
+        return;
+    }
+
+    g_in_thread_line = true;
     OutputBatch(line, length);
+    g_in_thread_line = false;
 }
 
 /* Выводит строку в системный канал отладки. Результат не проверяется: другого пути для строки нет. */
@@ -399,31 +421,41 @@ void SendBatchByUdp(const char *data, size_t size) {
     }
 }
 
+/* Принадлежит потоку журнала: неудачи записи после последней удачной, для повтора сообщения не чаще чем через 30. */
+size_t g_write_failures = 0;
+
 /* Выводит пакет строк: сначала по UDP, затем в файл на карте памяти одним обращением.
-   Если файловый лог выключен, строки уходят только в системный канал отладки. */
+   Разовая неудача записи журнал не выключает: строки пакета уходят в системный канал отладки,
+   сообщение о причине пишется в первый раз и затем через каждые 30 неудач. Если файловый лог
+   выключен рядом неудач, строки уходят только в системный канал отладки. */
 void OutputBatch(const char *data, size_t size) {
     SendBatchByUdp(data, size);
 
-    Result write_result = ResultSuccess();
-    if (g_log_file.IsEnabled()) {
-        write_result = g_log_file.Write(data, size);
-        if (R_FAILED(write_result)) {
-            /* Файловый лог отключается до конца работы модуля, работа модуля при этом не меняется. */
-            g_log_file.Disable();
-        }
+    if (!g_log_file.IsEnabled()) {
+        PrintLinesToDebug(data, size);
+        return;
     }
 
-    if (g_log_file.IsEnabled()) {
+    const Result write_result = g_log_file.Write(data, size);
+    if (R_SUCCEEDED(write_result)) {
+        g_write_failures = 0;
         return;
     }
 
     PrintLinesToDebug(data, size);
-
-    if (R_FAILED(write_result)) {
-        /* Причина печатается после строк, которые не попали в файл: они всё равно уходят в системный канал отладки. */
-        LogThreadLine("Запись в файл лога не удалась: ошибка %u-%u. Файловый лог отключён до конца работы модуля",
-                      static_cast<unsigned>(write_result.GetModule()), static_cast<unsigned>(write_result.GetDescription()));
+    if (g_log_file.IsEnabled()) {
+        g_write_failures++;
+        if (g_write_failures == 1 || g_write_failures % 30 == 0) {
+            LogThreadLine("Запись в файл лога не удалась: ошибка %u-%u (неудача %u). Запись продолжается со следующим пакетом",
+                          static_cast<unsigned>(write_result.GetModule()), static_cast<unsigned>(write_result.GetDescription()),
+                          static_cast<unsigned>(g_write_failures));
+        }
+        return;
     }
+
+    /* Причина печатается после строк, которые не попали в файл: они всё равно уходят в системный канал отладки. */
+    LogThreadLine("Запись в файл лога не удалась: ошибка %u-%u. Файловый лог отключён до конца работы модуля",
+                  static_cast<unsigned>(write_result.GetModule()), static_cast<unsigned>(write_result.GetDescription()));
 }
 
 /* Вынимает из буфера строки и выводит их. Возвращает true, если в буфере ещё остались строки. */

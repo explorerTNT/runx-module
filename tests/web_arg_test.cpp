@@ -372,6 +372,24 @@ static void TestShopAddress() {
           && std::strcmp(reinterpret_cast<const char *>(both.data() + HeaderSize + EntryHeaderSize + 128 + EntryHeaderSize), "eshop.nintendo.net/x") == 0, "магазин: запись 0x1 раньше записи 0x2");
 }
 
+/* Вид текста без значений: ряды букв и цифр с числом, разделители собой, прочее знаком вопроса. */
+static void TestShape() {
+    char shape[64];
+    const uint8_t *host_path = reinterpret_cast<const uint8_t *>("hac.lp1.savanna.srv.nintendo.net/ashigaru/x1");
+    check(DescribeShape(host_path, 64, shape, sizeof(shape)) && std::strcmp(shape, "a3.a20.a7.a3.a8.a3/a8/a0") == 0, "вид текста: имя с путём");
+    const uint8_t *leading_slash = reinterpret_cast<const uint8_t *>("/nintendo/switch/20");
+    check(DescribeShape(leading_slash, 32, shape, sizeof(shape)) && std::strcmp(shape, "/a8/a6/02") == 0, "вид текста: путь с косой черты");
+    const uint8_t *punctuation = reinterpret_cast<const uint8_t *>("A-b_C?x=%20&y");
+    check(DescribeShape(punctuation, 32, shape, sizeof(shape)) && std::strcmp(shape, "a-a_a?a=?02&a") == 0, "вид текста: знаки и проценты");
+    check(!DescribeShape(reinterpret_cast<const uint8_t *>(""), 8, shape, sizeof(shape)), "вид текста: пустой текст");
+    check(!DescribeShape(nullptr, 8, shape, sizeof(shape)) && shape[0] == '\0', "вид текста: нет данных");
+    check(!DescribeShape(host_path, 64, shape, 4) && std::strlen(shape) < 4 && !DescribeShape(host_path, 64, shape, 0) && !DescribeShape(host_path, 64, nullptr, 8), "вид текста: не помещается в буфер");
+    uint8_t long_text[200];
+    for (int i = 0; i < 199; i++) long_text[i] = 'a';
+    long_text[199] = 0;
+    check(DescribeShape(long_text, 200, shape, sizeof(shape)) && std::strcmp(shape, "a96") == 0, "вид текста: описывается начало текста");
+}
+
 /* Ответ апплета списком записей превращается в структуру, запросы блока переводятся в системный режим. */
 static void TestReplyAndSystemMode() {
     const char *callback = "nintendo://account.nx.sys?code=abc&state=s";
@@ -543,6 +561,9 @@ int main() {
 
     /* Адрес магазина без схемы заменяется страницей RunX. */
     TestShopAddress();
+
+    /* Вид текста адреса для журнала. */
+    TestShape();
 
     /* Ответ апплета и системный режим. */
     TestReplyAndSystemMode();
