@@ -2,9 +2,7 @@
 #include "runx_link_net.hpp"
 
 #include <arpa/inet.h>
-#include <fcntl.h>
 #include <netdb.h>
-#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -17,9 +15,8 @@ namespace runx::link {
 
     namespace {
 
-        constexpr u16 ServerPort        = 443;
-        constexpr u32 IoTimeoutMs       = 15000;
-        constexpr int ConnectTimeoutMs  = 10000;
+        constexpr u16 ServerPort   = 443;
+        constexpr u32 IoTimeoutMs  = 15000;
         constexpr size_t ResponseLengthMax = 16 * 1024;
 
         constexpr u32 VerifyFull = SslVerifyOption_PeerCa | SslVerifyOption_HostName | SslVerifyOption_DateCheck;
@@ -28,42 +25,43 @@ namespace runx::link {
             std::snprintf(out, out_size, "%u-%u", static_cast<unsigned>(R_MODULE(result)), static_cast<unsigned>(R_DESCRIPTION(result)));
         }
 
-        /* Адрес сервера: имя разрешается системным резолвером, при его неудаче берётся адрес. */
-        bool Resolve(const Server &server, sockaddr_in &target) {
+        /* Адрес сервера. Сначала берётся адрес из настройки: у сервера RunX он задан прямо, и запрос не зависит
+           от DNS. Сертификат всё равно проверяется по имени сервера. Если в настройке только имя, оно разрешается
+           системным резолвером. */
+        bool Resolve(const Server &server, sockaddr_in &target, std::string &failure) {
+            target            = sockaddr_in{};
+            target.sin_family = AF_INET;
+            target.sin_port   = htons(ServerPort);
+            if (inet_pton(AF_INET, server.address, &target.sin_addr) == 1) {
+                return true;
+            }
+
             addrinfo hints{};
             hints.ai_family   = AF_INET;
             hints.ai_socktype = SOCK_STREAM;
             addrinfo *result = nullptr;
-            if (getaddrinfo(server.name, nullptr, &hints, &result) == 0 && result != nullptr) {
-                std::memcpy(&target, result->ai_addr, sizeof(target));
-                freeaddrinfo(result);
-                return true;
+            const int resolved = getaddrinfo(server.name, nullptr, &hints, &result);
+            if (resolved != 0 || result == nullptr) {
+                failure = "Имя сервера RunX не разрешается: консоль не получила ответ от DNS.";
+                return false;
             }
-            target            = sockaddr_in{};
-            target.sin_family = AF_INET;
-            target.sin_port   = htons(ServerPort);
-            return inet_pton(AF_INET, server.address, &target.sin_addr) == 1;
+            std::memcpy(&target, result->ai_addr, sizeof(target));
+            freeaddrinfo(result);
+            return true;
         }
 
-        /* Подключается с ограничением по времени, затем возвращает сокет в блокирующий режим. */
-        bool Connect(const sockaddr_in &target, int fd) {
-            const int flags = fcntl(fd, F_GETFL, 0);
-            if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+        /* Подключается обычным блокирующим вызовом, как RunX Probe: домашние программы не поддерживают
+           неблокирующий режим для сокетов. Вызов идёт в фоновой нити, экран в это время отвечает. */
+        bool Connect(const sockaddr_in &target, int fd, std::string &failure) {
+            if (connect(fd, reinterpret_cast<const sockaddr *>(&target), sizeof(target)) != 0) {
+                const int error   = errno;
+                char text[256];
+                std::snprintf(text, sizeof(text), "Не удалось подключиться к серверу RunX (%s): ошибка сети %d. Проверьте подключение консоли к интернету.",
+                              inet_ntoa(target.sin_addr), error);
+                failure = text;
                 return false;
             }
-            if (connect(fd, reinterpret_cast<const sockaddr *>(&target), sizeof(target)) != 0 && errno != EINPROGRESS) {
-                return false;
-            }
-            pollfd descriptor{fd, POLLOUT, 0};
-            if (poll(&descriptor, 1, ConnectTimeoutMs) <= 0) {
-                return false;
-            }
-            int so_error = 0;
-            socklen_t length = sizeof(so_error);
-            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &length) != 0 || so_error != 0) {
-                return false;
-            }
-            return fcntl(fd, F_SETFL, flags) == 0;
+            return true;
         }
 
         bool WriteAll(SslConnection &connection, const std::string &request) {
@@ -133,8 +131,7 @@ namespace runx::link {
         failure.clear();
 
         sockaddr_in target{};
-        if (!Resolve(server, target)) {
-            failure = "Адрес сервера RunX не найден: нет сети или имя не разрешается.";
+        if (!Resolve(server, target, failure)) {
             return false;
         }
 
@@ -160,8 +157,8 @@ namespace runx::link {
             return R_SUCCEEDED(next);
         };
 
-        if (!Connect(target, fd)) {
-            failure = "Не удалось подключиться к серверу RunX: проверьте подключение консоли к сети.";
+        if (!Connect(target, fd, failure)) {
+            /* Причина уже записана. */
         } else if (run("CreateContext", sslCreateContext(&context, SslVersion_Auto))) {
             has_context = true;
             if (run("CreateConnection", sslContextCreateConnection(&context, &connection))) {
