@@ -43,6 +43,11 @@ constexpr size_t HostTextMax = 255;
 /* Тип записи с начальным адресом страницы (строка в записи размером 0xC00). */
 constexpr uint16_t UrlEntryType = 0x1;
 
+/* Вид апплета «магазин» и тип записи его первого адреса (строка без схемы, размер 0xC00).
+   Адрес магазина приходит в данных запуска, поэтому модуль может заменить его своей страницей. */
+constexpr uint32_t AppletKindShop   = 1;
+constexpr uint16_t ShopUrlEntryType = 0x2;
+
 /* Схема адреса страницы, в которой модуль меняет имя сервера. */
 constexpr size_t SchemeSize = 8; /* "https://" */
 
@@ -234,7 +239,7 @@ inline size_t AuthorityEnd(const uint8_t *text, size_t length) {
     return end;
 }
 
-/* Первая запись с адресом страницы или nullptr. */
+/* Первая запись типа 0x1 (адрес страницы со схемой) или nullptr. */
 inline const Entry *FindUrlEntry(const Block &block) {
     for (size_t index = 0; index < block.entry_count; index++) {
         if (block.entries[index].type == UrlEntryType) {
@@ -244,41 +249,22 @@ inline const Entry *FindUrlEntry(const Block &block) {
     return nullptr;
 }
 
-/* Копирует имя сервера из адреса страницы в буфер строкой с нулём. Возвращает false, если адрес
-   по схеме https не найден или имя не помещается в буфер. */
-inline bool CopyHost(const uint8_t *data, size_t size, const Block &block, char *out, size_t out_size) {
-    if (out_size == 0) {
-        return false;
+/* Первая запись с адресом страницы: типа 0x1 (адрес со схемой), а для вида «магазин» типа 0x2
+   (адрес без схемы). nullptr, если такой записи нет. */
+inline const Entry *FindPageEntry(const Block &block) {
+    const Entry *url = FindUrlEntry(block);
+    if (url != nullptr) {
+        return url;
     }
-    out[0] = '\0';
-    if (data == nullptr || block.layout != Layout::Ok) {
-        return false;
+    if (block.kind != AppletKindShop) {
+        return nullptr;
     }
-
-    const Entry *entry = FindUrlEntry(block);
-    if (entry == nullptr || entry->size == 0 || entry->offset > size || size - entry->offset < entry->size) {
-        return false;
-    }
-
-    const uint8_t *text = data + entry->offset;
-    const size_t length = TextLength(text, entry->size);
-    if (length >= entry->size || !IsScheme(text, length)) {
-        return false;
-    }
-
-    const size_t end = AuthorityEnd(text, length);
-    const size_t host_size = end - SchemeSize;
-    if (host_size == 0 || host_size >= out_size) {
-        return false;
-    }
-    for (size_t index = SchemeSize; index < end; index++) {
-        if (!IsHostSymbol(static_cast<char>(text[index]))) {
-            return false;
+    for (size_t index = 0; index < block.entry_count; index++) {
+        if (block.entries[index].type == ShopUrlEntryType) {
+            return &block.entries[index];
         }
-        out[index - SchemeSize] = static_cast<char>(text[index]);
     }
-    out[host_size] = '\0';
-    return true;
+    return nullptr;
 }
 
 /* Разбор адреса страницы: схема, имя сервера и его конец. */
@@ -289,8 +275,9 @@ struct PageParts {
 };
 
 /* Адрес по схеме http или https с именем сервера из допустимых знаков, законченный нулём в пределах
-   записи. Имя сервера начинается на схеме и идёт до authority_end. */
-inline bool ParsePageAddress(const uint8_t *text, size_t capacity, PageParts *out) {
+   записи. Имя сервера начинается на схеме и идёт до authority_end. С allow_schemeless принимается
+   и адрес без схемы (запись магазина): имя сервера идёт с первого знака. */
+inline bool ParsePageAddress(const uint8_t *text, size_t capacity, PageParts *out, bool allow_schemeless = false) {
     if (text == nullptr || out == nullptr || capacity == 0) {
         return false;
     }
@@ -308,8 +295,7 @@ inline bool ParsePageAddress(const uint8_t *text, size_t capacity, PageParts *ou
         scheme = SchemeSize;
     } else if (length >= 7 && text[0] == 'h' && text[1] == 't' && text[2] == 't' && text[3] == 'p' && text[4] == ':' && text[5] == '/' && text[6] == '/') {
         scheme = 7;
-    }
-    if (scheme == 0) {
+    } else if (!allow_schemeless) {
         return false;
     }
 
@@ -327,6 +313,39 @@ inline bool ParsePageAddress(const uint8_t *text, size_t capacity, PageParts *ou
     }
 
     *out = PageParts{scheme, end, length};
+    return true;
+}
+
+/* Копирует имя сервера из адреса страницы в буфер строкой с нулём. Возвращает false, если адрес
+   не найден (для магазина годится адрес без схемы) или имя не помещается в буфер. */
+inline bool CopyHost(const uint8_t *data, size_t size, const Block &block, char *out, size_t out_size) {
+    if (out_size == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    if (data == nullptr || block.layout != Layout::Ok) {
+        return false;
+    }
+
+    const Entry *entry = FindPageEntry(block);
+    if (entry == nullptr || entry->size == 0 || entry->offset > size || size - entry->offset < entry->size) {
+        return false;
+    }
+
+    PageParts parts{};
+    if (!ParsePageAddress(data + entry->offset, entry->size, &parts, entry->type == ShopUrlEntryType)) {
+        return false;
+    }
+
+    const uint8_t *text = data + entry->offset;
+    const size_t host_size = parts.authority_end - parts.scheme_size;
+    if (host_size == 0 || host_size >= out_size) {
+        return false;
+    }
+    for (size_t index = parts.scheme_size; index < parts.authority_end; index++) {
+        out[index - parts.scheme_size] = static_cast<char>(text[index]);
+    }
+    out[host_size] = '\0';
     return true;
 }
 
@@ -400,9 +419,12 @@ inline bool ReplaceHostInPlace(uint8_t *text, size_t capacity, const PageParts &
     return true;
 }
 
-/* Меняет адрес страницы (первая запись типа 0x1) по решению resolver и возвращает итог.
-   Для правила Host меняется только имя сервера после «https://»: параметры запроса не трогаются.
-   Для правила Template новый адрес складывается из шаблона и хвоста прежнего адреса.
+/* Меняет адрес страницы по решению resolver и возвращает итог. Адрес берётся из первой записи
+   типа 0x1, а для вида «магазин» из записи типа 0x2 (адрес без схемы).
+   Для правила Host меняется только имя сервера после «https://»: параметры запроса не трогаются;
+   адрес без схемы этим правилом не меняется.
+   Для правила Template новый адрес складывается из шаблона и хвоста прежнего адреса: так адрес
+   магазина без схемы заменяется полным адресом своей страницы.
    При любом сомнении адрес остаётся прежним: блок разобран не полностью, строка не закончена,
    имя записано недопустимыми знаками, правила нет, новый адрес не помещается в запись. */
 inline ReplaceReport ReplacePageAddress(uint8_t *data, size_t size, const Block &block, PageResolver resolver, void *context) {
@@ -411,7 +433,7 @@ inline ReplaceReport ReplacePageAddress(uint8_t *data, size_t size, const Block 
         return report;
     }
 
-    const Entry *entry = FindUrlEntry(block);
+    const Entry *entry = FindPageEntry(block);
     if (entry == nullptr || entry->size == 0 || entry->offset > size || size - entry->offset < entry->size) {
         report.status = ReplaceStatus::NotAddress;
         return report;
@@ -427,7 +449,7 @@ inline ReplaceReport ReplacePageAddress(uint8_t *data, size_t size, const Block 
     }
 
     PageParts parts{};
-    if (!ParsePageAddress(text, capacity, &parts)) {
+    if (!ParsePageAddress(text, capacity, &parts, entry->type == ShopUrlEntryType)) {
         report.status = ReplaceStatus::NotAddress;
         return report;
     }

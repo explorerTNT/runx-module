@@ -224,6 +224,7 @@ static PageDecision ResolveTemplate(void *context, const char *host, size_t host
         {"shop.example.test", "http://runx.example.test", PageTail::PathQuery},
         {"fixed.example.test", "http://runx.example.test/landing", PageTail::None},
         {"short.example.test", "http://runx.google.com/search", PageTail::Query},
+        {"eshop.nintendo.net", "http://runx.nintendo.com/switch", PageTail::None},
     };
     for (const Item &item : items) {
         if (std::strlen(item.host) == host_size && std::memcmp(host, item.host, host_size) == 0) {
@@ -277,6 +278,98 @@ static void TestPageTemplate() {
           && std::strcmp(head, "http://runx.google.com/search") == 0, "адрес без параметров запроса");
     check(CopyAddressHead(reinterpret_cast<const uint8_t *>("https://a.b/c"), 12, head, 8) == 7 && std::strcmp(head, "https:/") == 0, "длина описания ограничена");
     check(CopyAddressHead(nullptr, 8, head, sizeof(head)) == 0 && head[0] == '\0', "нет адреса");
+}
+
+/* Хранилище вида «магазин» (1): адрес без схемы в записи типа 0x2, затем записи 0x1B, 0x3 и 0xE. */
+static std::vector<uint8_t> MakeShopStorage(const char *address, size_t capacity, uint32_t kind = AppletKindShop) {
+    std::vector<uint8_t> b;
+    put16(b, 4); put16(b, 0); put32(b, kind);
+    put16(b, ShopUrlEntryType); put16(b, static_cast<uint16_t>(capacity)); put32(b, 0);
+    for (const char *p = address; *p; p++) b.push_back(static_cast<uint8_t>(*p));
+    while (b.size() < HeaderSize + EntryHeaderSize + capacity) b.push_back(0);
+    put16(b, 0x1B); put16(b, 4); put32(b, 0); put32(b, 0x01020304);
+    put16(b, CallbackUrlEntryType); put16(b, 0x40); put32(b, 0);
+    const size_t callback = b.size();
+    for (const char *p = "eshop://r"; *p; p++) b.push_back(static_cast<uint8_t>(*p));
+    b.push_back(0);
+    while (b.size() < callback + 0x40) b.push_back(0);
+    put16(b, 0xE); put16(b, 16); put32(b, 0);
+    for (int i = 0; i < 16; i++) b.push_back(0xAB);
+    return b;
+}
+
+/* Правило замены имени для адреса страницы: имя Nintendo заменяется, адрес со схемой сохраняется. */
+static PageDecision ResolvePageHost(void *, const char *host, size_t host_size) {
+    if (host_size == std::strlen(NintendoHost) && std::memcmp(host, NintendoHost, host_size) == 0) {
+        return PageDecision{true, PageRule::Host, PageTail::None, g_replacement};
+    }
+    return PageDecision{false, PageRule::Host, PageTail::None, nullptr};
+}
+
+static const char *ShopAddressOf(const std::vector<uint8_t> &b) {
+    return reinterpret_cast<const char *>(b.data() + HeaderSize + EntryHeaderSize);
+}
+
+/* Адрес магазина без схемы заменяется только шаблоном правила адреса страницы. */
+static void TestShopAddress() {
+    const char *address = "eshop.nintendo.net/nintendo/switch/home?lang=ru";
+    std::vector<uint8_t> b = MakeShopStorage(address, 0x100);
+    char host[HostTextMax];
+    check(CopyHost(b.data(), b.size(), Parse(b.data(), b.size()), host, sizeof(host)) && std::strcmp(host, "eshop.nintendo.net") == 0, "магазин: имя сервера из адреса без схемы");
+    ReplaceReport report = ReplacePageAddress(b.data(), b.size(), Parse(b.data(), b.size()), ResolveTemplate, nullptr);
+    check(report.status == ReplaceStatus::Replaced && report.old_length == std::strlen(address)
+          && report.new_length == std::strlen("http://runx.nintendo.com/switch"), "магазин: отчёт о замене");
+    check(std::strcmp(ShopAddressOf(b), "http://runx.nintendo.com/switch") == 0, "магазин: адрес заменён страницей RunX по http");
+
+    /* После строки нули до конца записи, прочие записи не тронуты. */
+    bool zeros = true;
+    for (size_t index = HeaderSize + EntryHeaderSize + report.new_length + 1; index < HeaderSize + EntryHeaderSize + 0x100; index++) {
+        zeros = zeros && b[index] == 0;
+    }
+    const std::vector<uint8_t> pristine = MakeShopStorage(address, 0x100);
+    const size_t rest = HeaderSize + EntryHeaderSize + 0x100;
+    check(zeros && b.size() == pristine.size() && std::memcmp(b.data() + rest, pristine.data() + rest, b.size() - rest) == 0, "магазин: запись дополнена нулями, прочие записи на месте");
+
+    /* Хвост «*»: путь и строка запроса прежнего адреса сохраняются. */
+    std::vector<uint8_t> tail = MakeShopStorage("shop.example.test:8443/ashigaru/page?a=1", 0x100);
+    report = ReplacePageAddress(tail.data(), tail.size(), Parse(tail.data(), tail.size()), ResolveTemplate, nullptr);
+    check(report.status == ReplaceStatus::Replaced && std::strcmp(ShopAddressOf(tail), "http://runx.example.test/ashigaru/page?a=1") == 0, "магазин: шаблон с путём и строкой запроса");
+
+    /* Правило замены имени адресу без схемы не подходит: адрес прежний. */
+    std::vector<uint8_t> name_only = MakeShopStorage("accounts.nintendo.com/x", 0x100);
+    const std::vector<uint8_t> name_original = name_only;
+    report = ReplacePageAddress(name_only.data(), name_only.size(), Parse(name_only.data(), name_only.size()), ResolvePageHost, nullptr);
+    check(report.status == ReplaceStatus::NotAddress && name_only == name_original, "магазин: правило замены имени не меняет адрес без схемы");
+
+    /* Не вид «магазин»: запись типа 0x2 не считается адресом (так запускается меню NSO с пустой записью). */
+    std::vector<uint8_t> other_kind = MakeShopStorage("eshop.nintendo.net/x", 0x100, 8);
+    const std::vector<uint8_t> other_original = other_kind;
+    report = ReplacePageAddress(other_kind.data(), other_kind.size(), Parse(other_kind.data(), other_kind.size()), ResolveTemplate, nullptr);
+    check(report.status == ReplaceStatus::NotAddress && other_kind == other_original && FindPageEntry(Parse(other_kind.data(), other_kind.size())) == nullptr, "вид не «магазин»: запись 0x2 не адрес");
+
+    /* Пустая запись адреса и правила для имени нет: адрес прежний. */
+    std::vector<uint8_t> empty = MakeShopStorage("", 0x100);
+    report = ReplacePageAddress(empty.data(), empty.size(), Parse(empty.data(), empty.size()), ResolveTemplate, nullptr);
+    check(report.status == ReplaceStatus::NotAddress, "магазин: пустой адрес не меняется");
+    std::vector<uint8_t> unknown = MakeShopStorage("example.org/a", 0x100);
+    const std::vector<uint8_t> unknown_original = unknown;
+    report = ReplacePageAddress(unknown.data(), unknown.size(), Parse(unknown.data(), unknown.size()), ResolveTemplate, nullptr);
+    check(report.status == ReplaceStatus::Kept && unknown == unknown_original, "магазин: правила для имени нет");
+
+    /* Запись типа 0x1 имеет преимущество перед записью магазина. */
+    std::vector<uint8_t> both;
+    put16(both, 2); put16(both, 0); put32(both, AppletKindShop);
+    put16(both, UrlEntryType); put16(both, 128); put32(both, 0);
+    for (const char *p = "https://accounts.nintendo.com/authorize?state=s"; *p; p++) both.push_back(static_cast<uint8_t>(*p));
+    both.push_back(0);
+    while (both.size() < HeaderSize + EntryHeaderSize + 128) both.push_back(0);
+    put16(both, ShopUrlEntryType); put16(both, 64); put32(both, 0);
+    for (const char *p = "eshop.nintendo.net/x"; *p; p++) both.push_back(static_cast<uint8_t>(*p));
+    both.push_back(0);
+    while (both.size() < HeaderSize + EntryHeaderSize + 128 + EntryHeaderSize + 64) both.push_back(0);
+    report = ReplacePageAddress(both.data(), both.size(), Parse(both.data(), both.size()), ResolveTemplate, nullptr);
+    check(report.status == ReplaceStatus::Replaced && std::strcmp(ShopAddressOf(both), "http://runx.google.com/search?state=s") == 0
+          && std::strcmp(reinterpret_cast<const char *>(both.data() + HeaderSize + EntryHeaderSize + 128 + EntryHeaderSize), "eshop.nintendo.net/x") == 0, "магазин: запись 0x1 раньше записи 0x2");
 }
 
 /* Ответ апплета списком записей превращается в структуру, запросы блока переводятся в системный режим. */
@@ -447,6 +540,9 @@ int main() {
 
     /* Адрес страницы по шаблону правила. */
     TestPageTemplate();
+
+    /* Адрес магазина без схемы заменяется страницей RunX. */
+    TestShopAddress();
 
     /* Ответ апплета и системный режим. */
     TestReplyAndSystemMode();

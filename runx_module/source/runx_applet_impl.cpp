@@ -375,7 +375,8 @@ namespace {
         R_RETURN(WriteReplyStorage(pid, out_replacement));
     }
 
-    /* Меняет адрес страницы по правилам из hosts.txt и пишет итог: адреса без параметров запроса. */
+    /* Меняет адрес страницы по правилам из hosts.txt и пишет итог: адреса без параметров запроса.
+       Для вида «магазин» адрес берётся из записи типа 0x2 и заменяется только целиком, шаблоном правила. */
     void RewritePageAddress(u64 program_id, uint8_t *data, size_t size, const runx::web_arg::Block &block) {
         const auto pid = static_cast<unsigned long>(program_id);
         char host[runx::web_arg::HostTextMax];
@@ -391,7 +392,7 @@ namespace {
         char parameters[runx::web_arg::QueryDescriptionMax];
         char query_note[runx::web_arg::QueryDescriptionMax + 96];
         const char *query_text = "нет";
-        const runx::web_arg::Entry *entry = runx::web_arg::FindUrlEntry(block);
+        const runx::web_arg::Entry *entry = runx::web_arg::FindPageEntry(block);
         runx::web_arg::CopyAddressHead(entry != nullptr ? data + entry->offset : nullptr, entry != nullptr ? entry->size : 0, address, sizeof(address));
         /* Имена параметров и длины значений: по ним видно, какими параметрами консоль запрашивает вход.
            Сами значения (идентификаторы запроса консоли) остаются за пределами журнала. */
