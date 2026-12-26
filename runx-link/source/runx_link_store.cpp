@@ -122,9 +122,15 @@ namespace runx::link {
             return false;
         }
         if (std::rename(temporary.c_str(), CodePath) != 0) {
-            std::remove(temporary.c_str());
-            failure = "Не удалось заменить файл кода на карте памяти.";
-            return false;
+            // Файловая система карты памяти отвергает переименование поверх существующего файла.
+            // Прежний код после нового входа недействителен, поэтому файл удаляется и попытка повторяется,
+            // как это делает модуль для файла аренды.
+            std::remove(CodePath);
+            if (std::rename(temporary.c_str(), CodePath) != 0) {
+                std::remove(temporary.c_str());
+                failure = "Не удалось заменить файл кода на карте памяти.";
+                return false;
+            }
         }
         return true;
     }
