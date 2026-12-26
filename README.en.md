@@ -4,7 +4,7 @@
 
 This is a short English summary of [README.md](README.md). The Russian README is the full description and prevails if the two differ.
 
-**Status as of 23 December 2026: prototype, work in progress, no real game sessions.** The module is not ready for playing through RunX. Verified on a real console: the console connecting to the RunX server, linking a RunX account to a console profile (with a link code and with the RunX Link app), the profile page, friends and membership. No game has been played through RunX yet. There is no public RunX service: during development each contributor runs their own RunX server, and the console talks only to that server. Install the module only if you develop it.
+**Status as of 26 December 2026: prototype, work in progress, no match has been played through RunX yet.** Build 0.2.25 and scheme B are verified on the project owner's console: Splatoon 3 accepted the RunX certificate, entered the online lobby without an error window (with the BCAT verification-key patch) and created a matchmaking ticket. By 23 December 2026, verified on a real console: the console connecting to the RunX server, linking a RunX account to a console profile (with a link code and with the RunX Link app), the profile page, friends and membership. There is no public RunX service: during development each contributor runs their own RunX server, and the console talks only to that server. Install the module only if you develop it.
 
 RunX Network is an independent community project ([main repository](https://github.com/explorerTNT/RunX)). It is not a Nintendo product and is not affiliated with Nintendo Co., Ltd.
 
@@ -68,7 +68,9 @@ By 23 December 2026 (module build 0.2.23, firmware 22.5.0, Atmosphère 1.11.2):
 - the profile page opens without a crash; friends and membership are answered by the RunX server;
 - the module log over UDP, and the log file that survives a single failed write to the memory card.
 
-Not working yet: the QR code parameter on the profile page, news (needs a Nintendo key), single sign-on (the console does not accept the server answer), game sessions. For Splatoon 3 the module can replace nothing: the game builds its TLS connections with its own implementation (see "Open questions" in the Russian README).
+On 26 December 2026 (build 0.2.25, scheme B): Splatoon 3 accepted the RunX certificate for the tenant name (the module log says the RunX root was added to the root certificate list of the ssl service) and entered the online lobby without an error window, once the server served a signed game data list and the BCAT verification-key patch was on the console. The game created a matchmaking ticket. The match is unverified.
+
+Not working yet: the QR code parameter on the profile page, news content (RunX does not serve it yet), single sign-on (the console does not accept the server answer), a match (a matchmaking ticket is created, the match is unverified). For Splatoon 3 replacing the server name in the TLS service has no effect: the game builds its TLS connections with its own implementation, so scheme B works for it (section «The RunX root in the root certificate list»).
 
 ## BCAT verification-key patch
 
@@ -80,7 +82,7 @@ Decision of the project owner of 26 December 2026: plaza news and festival resou
 - Offset, build and format come from the open implementation OpenPak (`news/tools/news-patch/README.md`, `news/cmd/newspatch`), where they were verified on a real console: with such a patch the console accepts signed containers.
 - Installation: put the file into `atmosphere/exefs_patches/runx_bcat_key/` and reboot the console. Rollback: delete the file and reboot. The file is selected by the module build and does not apply on other firmware.
 - While the patch is installed the console accepts only containers signed by RunX. The console does not talk to Nintendo servers anyway.
-- What it gives: with the signed list (`deploy/bcat` in the server repository) the `2122-0081` window should go away. RunX does not serve news content yet: the list has no directories.
+- What it gives (verified on a console on 26 December 2026): with the patch and the signed list of the server (`deploy/bcat` in the server repository, four empty region directories) the error window is gone and the game enters the online lobby. RunX does not serve news content yet: the directories in the list are empty.
 
 ## Contributing
 
@@ -90,7 +92,7 @@ The project is volunteer-run. You may write in Russian or in English. Only the p
 
 The full review dated 19 December 2026 is in the Russian README, section «Юридические блокеры». Summary: under paragraph 2 of Article 1299 of the Civil Code of the Russian Federation the project's interpretation is that the module does not fall under the ban. It disables no technical protection measure: signature checks, encryption and the console's certificate verification stay in force, and the module only routes the console's connections to an independent server. Paragraph 108 of the Plenum of the Supreme Court of the Russian Federation No. 10 of 23 April 2019 says the ban does not cover technologies originally developed and distributed for purposes unrelated to circumvention. This is an interpretation, not a court-tested conclusion, and no lawyer has reviewed it.
 
-Addition of 26 December 2026 (decision of the project owner, scheme B): the module adds the RunX root to the root certificate list the TLS service hands to a process. Certificate verification in processes stays enabled: the console verifies the RunX server certificate for Nintendo server names against the RunX root. The module changes neither the system certificate store nor the system software. The note on this decision (statutes, interpretations, questions for a lawyer) is kept by the project owner outside the repository.
+Addition of 26 December 2026 (decision of the project owner, scheme B): the module adds the RunX root to the root certificate list the TLS service hands to a process. Certificate verification in processes stays enabled: the console verifies the RunX server certificate for Nintendo server names against the RunX root. The module changes neither the system certificate store nor the system software. The note on this decision (statutes, interpretations, questions for a lawyer) is kept by the project owner outside the repository. Verified on the project owner's console on 26 December 2026: Splatoon 3 accepted the RunX certificate for the tenant name and entered the online lobby.
 
 Another decision of 26 December 2026: the BCAT verification-key patch in the `bcat` system module. Replacing a verification key may be treated as removing restrictions imposed by a technical protection measure (paragraph 2 of Article 1299 of the Civil Code of the Russian Federation); signature verification stays, only the key changes. The risk was assessed and accepted by the project owner; a lawyer has not checked this decision.
 
