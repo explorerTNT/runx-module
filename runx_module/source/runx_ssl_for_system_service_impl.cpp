@@ -44,11 +44,12 @@ Result SslServiceForSystemImpl::GetCertificates(const ams::sf::InArray<ams::ssl:
     /* Список пишет настоящая служба прямо в буфер процесса, затем модуль добавляет в него корень RunX
        (схема B): процесс с собственной реализацией TLS, например Splatoon 3, проверяет сертификат сервера
        RunX для имени Nintendo по этому списку. Замена имени сервера таким процессам не видна. */
+    if (ids.GetSize() == 0) {
+        /* Пустой список идентификаторов модулю нечего дополнять: запрос передаётся службе как есть. */
+        R_RETURN(sm::mitm::ResultShouldForwardToSession());
+    }
     const u32 *requested = reinterpret_cast<const u32 *>(ids.GetPointer());
     R_TRY(sslsGetCertificates_sfMitm(m_forward_service.get(), requested, ids.GetSize(), certificates_count.GetPointer(), certificates.GetPointer(), certificates.GetSize()));
-    if (ids.GetSize() == 0) {
-        R_SUCCEED();
-    }
     const void *replaced = nullptr;
     size_t replaced_size = 0;
     R_TRY(ProbeReplacedCertificate(replaced, replaced_size));
@@ -72,11 +73,12 @@ Result SslServiceForSystemImpl::GetCertificates(const ams::sf::InArray<ams::ssl:
 Result SslServiceForSystemImpl::GetCertificateBufSize(const ams::sf::InArray<ams::ssl::sf::CaCertificateId> &ids, ams::sf::Out<u32> buffer_size) {
     RUNX_TRACE("GetCertificateBufSize");
     /* Размер растёт на столько, на сколько список вырастет от корня RunX: буфер процесс выделяет по этому размеру. */
+    if (ids.GetSize() == 0) {
+        /* Пустой список идентификаторов модулю нечего дополнять: запрос передаётся службе как есть. */
+        R_RETURN(sm::mitm::ResultShouldForwardToSession());
+    }
     const u32 *requested = reinterpret_cast<const u32 *>(ids.GetPointer());
     R_TRY(sslsGetCertificateBufSize_sfMitm(m_forward_service.get(), requested, ids.GetSize(), buffer_size.GetPointer()));
-    if (ids.GetSize() == 0) {
-        R_SUCCEED();
-    }
     const void *replaced = nullptr;
     size_t replaced_size = 0;
     R_TRY(ProbeReplacedCertificate(replaced, replaced_size));
