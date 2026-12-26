@@ -26,7 +26,7 @@ Games with their own TLS implementation (Splatoon 3, for example) do not build t
 
 Certificate verification in processes stays enabled. The module changes neither the system certificate store nor the system software: only the reply of the service to one process. The private key of the root is kept by the project owner outside the repository; the module carries one root certificate (`runx_module/source/runx_root_ca_data.cpp`, built by `tools/gen-root-ca-data.sh`). The list logic is checked on a computer by `tools/test-root-certificates.sh`.
 
-In the module log this shows as the lines about the obsolete root in the certificate store and about the RunX root added to the certificate list of the service. Verification on a real console is in progress (build 0.2.24).
+The reply of the service is laid out as an array of 24-byte entries (identifier, trust status, size, data offset) followed by the certificates themselves. The module changes the reply in the same format: the entry of the root gets the trusted status and the data of the list is packed again in order. In the module log this shows as the lines about the obsolete root in the certificate store and about the RunX root added to the certificate list of the service. Verification on a real console is in progress (build 0.2.25).
 
 ## What the module does not do
 

@@ -53,15 +53,13 @@ namespace ams::ssl::sf::impl {
             Result CreateContextForSystem(const ams::ssl::sf::SslVersion &version, const ams::sf::ClientProcessId &client_pid, ams::sf::Out<ams::sf::SharedPointer<ams::ssl::sf::ISslContextForSystem>> out);
 
         private:
-            /* Один раз за сеанс запрашивает у настоящей службы сертификат устаревшего корня (слот 1033,
-               DST Root CA X3), чтобы заменить его в списке корнем RunX. Слота в хранилище нет: корень
-               дописывается в конец списка. */
-            Result ProbeReplacedCertificate(const void *&replaced, size_t &replaced_size);
+            /* Один раз за сеанс спрашивает у настоящей службы, есть ли в хранилище устаревший корень
+               (DST Root CA X3, слот 1033). Он есть: корень RunX в ответе занимает его запись.
+               Нет: корень дописывается новой записью. */
+            Result ProbeReplacedCertificate(bool &store_has_replaced);
 
             bool m_replaced_probed = false;
             bool m_replaced_present = false;
-            size_t m_replaced_size = 0;
-            alignas(4) u8 m_replaced_der[ams::runx::root_certificates::MaxStoredCertificateSize];
     };
 
     static_assert(ams::ssl::sf::IsISslServiceForSystem<ams::ssl::sf::impl::SslServiceForSystemImpl>);
