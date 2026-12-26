@@ -34,7 +34,7 @@ The reply of the service is laid out as an array of 24-byte entries (identifier,
 - It does not install or substitute certificate authorities in the console system. The one addition: the module adds the RunX root to the certificate list the service hands to a process (see above).
 - It does not record traffic.
 - It does not use Nintendo keys, certificates or data.
-- It does not modify the console system software.
+- The module itself does not modify the console system software. The one change to the system is the separate BCAT verification-key patch (section «BCAT verification-key patch»), decision of the project owner of 26 December 2026.
 - It does not see traffic that bypasses the TLS services (games with their own TLS implementation, for example Splatoon 3). For such processes the module adds the RunX root to the root certificate list they take from the TLS service.
 
 ## Safety
@@ -70,6 +70,18 @@ By 23 December 2026 (module build 0.2.23, firmware 22.5.0, Atmosphère 1.11.2):
 
 Not working yet: the QR code parameter on the profile page, news (needs a Nintendo key), single sign-on (the console does not accept the server answer), game sessions. For Splatoon 3 the module can replace nothing: the game builds its TLS connections with its own implementation (see "Open questions" in the Russian README).
 
+## BCAT verification-key patch
+
+The console downloads game and news data (BCAT) as containers with an RSA-2048 signature and verifies the signature with a key built into the `bcat` system module. The RunX server has no Nintendo key, so the console rejects anything RunX signs: Splatoon 3 shows `2122-0081` on entering the game and in the lobby.
+
+Decision of the project owner of 26 December 2026: plaza news and festival resources must work. For that the console gets one data patch: in the `bcat` module the public verification key is replaced with the public key of RunX. Signature verification stays enabled; only the key it is done with changes.
+
+- File: `patches/runx_bcat_key/6D9772A733E2370B3F401EFEB7CA8F664309BD66000000000000000000000000.ips`, 270 bytes. It replaces 257 bytes at offset 0x220C24 of the `bcat` module (firmware build 22.5.0): a zero byte and the RSA-2048 modulus. The exponent and everything else stay. The public key is next to it: `patches/runx_bcat_key/runx-bcat-public.pem`. The private signing key is kept by the project owner outside the repository.
+- Offset, build and format come from the open implementation OpenPak (`news/tools/news-patch/README.md`, `news/cmd/newspatch`), where they were verified on a real console: with such a patch the console accepts signed containers.
+- Installation: put the file into `atmosphere/exefs_patches/runx_bcat_key/` and reboot the console. Rollback: delete the file and reboot. The file is selected by the module build and does not apply on other firmware.
+- While the patch is installed the console accepts only containers signed by RunX. The console does not talk to Nintendo servers anyway.
+- What it gives: with the signed list (`deploy/bcat` in the server repository) the `2122-0081` window should go away. RunX does not serve news content yet: the list has no directories.
+
 ## Contributing
 
 The project is volunteer-run. You may write in Russian or in English. Only the project owner can check the module on a real console. Tasks for the module carry the `switch-module` label in the [main repository](https://github.com/explorerTNT/RunX/labels/switch-module). During development there is no support for installing the module on a console.
@@ -79,6 +91,8 @@ The project is volunteer-run. You may write in Russian or in English. Only the p
 The full review dated 19 December 2026 is in the Russian README, section «Юридические блокеры». Summary: under paragraph 2 of Article 1299 of the Civil Code of the Russian Federation the project's interpretation is that the module does not fall under the ban. It disables no technical protection measure: signature checks, encryption and the console's certificate verification stay in force, and the module only routes the console's connections to an independent server. Paragraph 108 of the Plenum of the Supreme Court of the Russian Federation No. 10 of 23 April 2019 says the ban does not cover technologies originally developed and distributed for purposes unrelated to circumvention. This is an interpretation, not a court-tested conclusion, and no lawyer has reviewed it.
 
 Addition of 26 December 2026 (decision of the project owner, scheme B): the module adds the RunX root to the root certificate list the TLS service hands to a process. Certificate verification in processes stays enabled: the console verifies the RunX server certificate for Nintendo server names against the RunX root. The module changes neither the system certificate store nor the system software. The note on this decision (statutes, interpretations, questions for a lawyer) is kept by the project owner outside the repository.
+
+Another decision of 26 December 2026: the BCAT verification-key patch in the `bcat` system module. Replacing a verification key may be treated as removing restrictions imposed by a technical protection measure (paragraph 2 of Article 1299 of the Civil Code of the Russian Federation); signature verification stays, only the key changes. The risk was assessed and accepted by the project owner; a lawyer has not checked this decision.
 
 ## Origin and licence
 
