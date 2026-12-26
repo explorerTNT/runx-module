@@ -22,6 +22,7 @@
 #include "runx_ssl_types.hpp"
 #include "runx_ssl_passthrough.hpp"
 #include "runx_ssl_context_impl.hpp"
+#include "runx_root_certificates.hpp"
 
 #define AMS_INTERFACE_ISSLSERVICE_INFO(C, H) \
     AMS_SF_METHOD_INFO(C, H, 0, Result, CreateContext, (const ams::ssl::sf::SslVersion &version, const ams::sf::ClientProcessId &client_pid, ams::sf::Out<ams::sf::SharedPointer<ams::ssl::sf::ISslContext>> out), (version, client_pid, out)) \
@@ -49,8 +50,20 @@ namespace ams::ssl::sf::impl {
             Result GetCertificates(const ams::sf::InArray<ams::ssl::sf::CaCertificateId> &ids, ams::sf::Out<u32> certificates_count, const ams::sf::OutBuffer &certificates);
             Result GetCertificateBufSize(const ams::sf::InArray<ams::ssl::sf::CaCertificateId> &ids, ams::sf::Out<u32> buffer_size);
 
+
             /* Команды без обработчика в модуле. */
             RUNX_PASSTHROUGH_DECLARATIONS_SERVICE
+
+        private:
+            /* Один раз за сеанс запрашивает у настоящей службы сертификат устаревшего корня (слот 1033,
+               DST Root CA X3), чтобы заменить его в списке корнем RunX. Слота в
+               хранилистве нет: корень дописывается в конец списка. */
+            Result ProbeReplacedCertificate(const void *&replaced, size_t &replaced_size);
+
+            bool m_replaced_probed = false;
+            bool m_replaced_present = false;
+            size_t m_replaced_size = 0;
+            alignas(4) u8 m_replaced_der[ams::runx::root_certificates::MaxStoredCertificateSize];
     };
 
     static_assert(ams::ssl::sf::IsISslService<ams::ssl::sf::impl::SslServiceImpl>);

@@ -22,10 +22,12 @@
 #include "runx_ssl_types.hpp"
 #include "runx_ssl_context_impl.hpp"
 #include "runx_ssl_context_for_system_impl.hpp"
+#include "runx_root_certificates.hpp"
 
 #define AMS_INTERFACE_ISSLSERVICEFORSYSTEM_INFO(C, H) \
     AMS_SF_METHOD_INFO(C, H, 0, Result, CreateContext, (const ams::ssl::sf::SslVersion &version, const ams::sf::ClientProcessId &client_pid, ams::sf::Out<ams::sf::SharedPointer<ams::ssl::sf::ISslContext>> out), (version, client_pid, out)) \
     AMS_SF_METHOD_INFO(C, H, 2, Result, GetCertificates, (const ams::sf::InArray<ams::ssl::sf::CaCertificateId> &ids, ams::sf::Out<u32> certificates_count, const ams::sf::OutBuffer &certificates), (ids, certificates_count, certificates)) \
+    AMS_SF_METHOD_INFO(C, H, 3, Result, GetCertificateBufSize, (const ams::sf::InArray<ams::ssl::sf::CaCertificateId> &ids, ams::sf::Out<u32> buffer_size), (ids, buffer_size)) \
     AMS_SF_METHOD_INFO(C, H, 100, Result, CreateContextForSystem, (const ams::ssl::sf::SslVersion &version, const ams::sf::ClientProcessId &client_pid, ams::sf::Out<ams::sf::SharedPointer<ams::ssl::sf::ISslContextForSystem>> out), (version, client_pid, out))
 
 AMS_SF_DEFINE_MITM_INTERFACE(ams::ssl::sf, ISslServiceForSystem, AMS_INTERFACE_ISSLSERVICEFORSYSTEM_INFO, 0xA864049E)
@@ -46,7 +48,20 @@ namespace ams::ssl::sf::impl {
 
             Result CreateContext(const ams::ssl::sf::SslVersion &version, const ams::sf::ClientProcessId &client_pid, ams::sf::Out<ams::sf::SharedPointer<ams::ssl::sf::ISslContext>> out);
             Result GetCertificates(const ams::sf::InArray<ams::ssl::sf::CaCertificateId> &ids, ams::sf::Out<u32> certificates_count, const ams::sf::OutBuffer &certificates);
+            Result GetCertificateBufSize(const ams::sf::InArray<ams::ssl::sf::CaCertificateId> &ids, ams::sf::Out<u32> buffer_size);
+
             Result CreateContextForSystem(const ams::ssl::sf::SslVersion &version, const ams::sf::ClientProcessId &client_pid, ams::sf::Out<ams::sf::SharedPointer<ams::ssl::sf::ISslContextForSystem>> out);
+
+        private:
+            /* Один раз за сеанс запрашивает у настоящей службы сертификат устаревшего корня (слот 1033,
+               DST Root CA X3), чтобы заменить его в списке корнем RunX. Слота в хранилище нет: корень
+               дописывается в конец списка. */
+            Result ProbeReplacedCertificate(const void *&replaced, size_t &replaced_size);
+
+            bool m_replaced_probed = false;
+            bool m_replaced_present = false;
+            size_t m_replaced_size = 0;
+            alignas(4) u8 m_replaced_der[ams::runx::root_certificates::MaxStoredCertificateSize];
     };
 
     static_assert(ams::ssl::sf::IsISslServiceForSystem<ams::ssl::sf::impl::SslServiceForSystemImpl>);

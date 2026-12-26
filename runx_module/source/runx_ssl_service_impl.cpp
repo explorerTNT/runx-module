@@ -46,17 +46,79 @@ Result SslServiceImpl::CreateContext(const ams::ssl::sf::SslVersion &version, co
 
 Result SslServiceImpl::GetCertificates(const ams::sf::InArray<ams::ssl::sf::CaCertificateId> &ids, ams::sf::Out<u32> certificates_count, const ams::sf::OutBuffer &certificates) {
     RUNX_TRACE("GetCertificates");
-    /* Запрос передаётся службе без изменений: модуль не меняет список сертификатов. */
-    AMS_UNUSED(ids, certificates_count, certificates);
-    R_RETURN(sm::mitm::ResultShouldForwardToSession());
+    /* Список пишет настоящая служба прямо в буфер процесса, затем модуль добавляет в него корень RunX
+       (схема B): процесс с собственной реализацией TLS, например Splatoon 3, проверяет сертификат сервера
+       RunX для имени Nintendo по этому списку. Замена имени сервера таким процессам не видна. */
+    const u32 *requested = reinterpret_cast<const u32 *>(ids.GetPointer());
+    R_TRY(sslGetCertificates_sfMitm(m_forward_service.get(), requested, ids.GetSize(), certificates_count.GetPointer(), certificates.GetPointer(), certificates.GetSize()));
+    if (ids.GetSize() == 0) {
+        R_SUCCEED();
+    }
+    const void *replaced = nullptr;
+    size_t replaced_size = 0;
+    R_TRY(ProbeReplacedCertificate(replaced, replaced_size));
+    if (!ams::runx::root_certificates::ContainsId(requested, ids.GetSize(), ams::runx::root_certificates::ReplacedCertificateId)) {
+        replaced      = nullptr;
+        replaced_size = 0;
+    }
+    const auto result = ams::runx::root_certificates::Augment(certificates.GetPointer(), certificates.GetSize(), *certificates_count.GetPointer(), replaced, replaced_size);
+    if (result == ams::runx::root_certificates::AugmentResult::Unchanged) {
+        ams::runx::LogLine("Процесс %016lx: корень RunX в список корневых сертификатов не добавлен: не хватило места или данные не разобраны",
+                           static_cast<unsigned long>(m_client_info.program_id.value));
+    } else {
+        ams::runx::LogLine("Процесс %016lx: в список корневых сертификатов службы ssl добавлен корень RunX (%s), сертификатов %u",
+                           static_cast<unsigned long>(m_client_info.program_id.value),
+                           result == ams::runx::root_certificates::AugmentResult::Replaced ? "на месте устаревшего" : "в конце списка",
+                           static_cast<unsigned>(*certificates_count.GetPointer()));
+    }
+    R_SUCCEED();
 }
+
 
 Result SslServiceImpl::GetCertificateBufSize(const ams::sf::InArray<ams::ssl::sf::CaCertificateId> &ids, ams::sf::Out<u32> buffer_size) {
     RUNX_TRACE("GetCertificateBufSize");
-    /* Запрос передаётся службе без изменений: модуль не меняет список сертификатов. */
-    AMS_UNUSED(ids, buffer_size);
-    R_RETURN(sm::mitm::ResultShouldForwardToSession());
+    /* Размер растёт на столько, на сколько список вырастет от корня RunX: буфер процесс выделяет по этому размеру. */
+    const u32 *requested = reinterpret_cast<const u32 *>(ids.GetPointer());
+    R_TRY(sslGetCertificateBufSize_sfMitm(m_forward_service.get(), requested, ids.GetSize(), buffer_size.GetPointer()));
+    if (ids.GetSize() == 0) {
+        R_SUCCEED();
+    }
+    const void *replaced = nullptr;
+    size_t replaced_size = 0;
+    R_TRY(ProbeReplacedCertificate(replaced, replaced_size));
+    if (!ams::runx::root_certificates::ContainsId(requested, ids.GetSize(), ams::runx::root_certificates::ReplacedCertificateId)) {
+        replaced      = nullptr;
+        replaced_size = 0;
+    }
+    if (!ams::runx::root_certificates::AdjustBufferSize(*buffer_size.GetPointer(), replaced, replaced_size)) {
+        ams::runx::LogLine("Процесс %016lx: размер списка корневых сертификатов с корнем RunX не помещается в 32 бита: оставлен прежним",
+                           static_cast<unsigned long>(m_client_info.program_id.value));
+    }
+    R_SUCCEED();
 }
+
+Result SslServiceImpl::ProbeReplacedCertificate(const void *&replaced, size_t &replaced_size) {
+    if (!m_replaced_probed) {
+        m_replaced_probed  = true;
+        m_replaced_present = false;
+        m_replaced_size    = 0;
+        const u32 id = ams::runx::root_certificates::ReplacedCertificateId;
+        u32 size  = 0;
+        u32 count = 0;
+        if (R_SUCCEEDED(sslGetCertificateBufSize_sfMitm(m_forward_service.get(), std::addressof(id), 1, std::addressof(size))) && size > 0 && size <= ams::runx::root_certificates::MaxStoredCertificateSize
+            && R_SUCCEEDED(sslGetCertificates_sfMitm(m_forward_service.get(), std::addressof(id), 1, std::addressof(count), m_replaced_der, sizeof(m_replaced_der))) && count == 1) {
+            m_replaced_present = true;
+            m_replaced_size    = size;
+        }
+        ams::runx::LogLine("Процесс %016lx: устаревший корень в хранилище сертификатов %s",
+                           static_cast<unsigned long>(m_client_info.program_id.value),
+                           m_replaced_present ? "найден, в списке заменяется корнем RunX" : "не найден, корень RunX дописывается в конец списка");
+    }
+    replaced      = m_replaced_present ? static_cast<const void *>(m_replaced_der) : nullptr;
+    replaced_size = m_replaced_present ? m_replaced_size : 0;
+    R_SUCCEED();
+}
+
 
 RUNX_PASSTHROUGH_DEFINITIONS_SERVICE(SslServiceImpl)
 

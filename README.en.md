@@ -20,14 +20,22 @@ A system module for a Nintendo Switch running [Atmosphère](https://github.com/A
 
 For the account linking browser the module can also, behind a flag, replace the server name in the page address and hand a link code to the console as the browser's result.
 
+### The RunX root in the root certificate list
+
+Games with their own TLS implementation (Splatoon 3, for example) do not build their connection through the system service: they only take the root certificate list from it and verify the server themselves. Replacing the server name has no effect on them. So when a process asks the `ssl` or `ssl:s` service for the certificate list, the module adds the RunX root to it (scheme B, decision of the project owner of 26 December 2026): the root takes the place of the obsolete DST Root CA X3 when that one is in the list, otherwise it is appended. For Nintendo server names the RunX server presents a certificate signed by this root, and the game accepts it with its own verification, without game patches.
+
+Certificate verification in processes stays enabled. The module changes neither the system certificate store nor the system software: only the reply of the service to one process. The private key of the root is kept by the project owner outside the repository; the module carries one root certificate (`runx_module/source/runx_root_ca_data.cpp`, built by `tools/gen-root-ca-data.sh`). The list logic is checked on a computer by `tools/test-root-certificates.sh`.
+
+In the module log this shows as the lines about the obsolete root in the certificate store and about the RunX root added to the certificate list of the service. Verification on a real console is in progress (build 0.2.24).
+
 ## What the module does not do
 
 - It does not disable certificate verification or change its settings.
-- It does not install or substitute certificate authorities.
+- It does not install or substitute certificate authorities in the console system. The one addition: the module adds the RunX root to the certificate list the service hands to a process (see above).
 - It does not record traffic.
 - It does not use Nintendo keys, certificates or data.
 - It does not modify the console system software.
-- It does not see traffic that bypasses the TLS services (games with their own TLS implementation, for example Splatoon 3).
+- It does not see traffic that bypasses the TLS services (games with their own TLS implementation, for example Splatoon 3). For such processes the module adds the RunX root to the root certificate list they take from the TLS service.
 
 ## Safety
 
@@ -69,6 +77,8 @@ The project is volunteer-run. You may write in Russian or in English. Only the p
 ## Legal note
 
 The full review dated 19 December 2026 is in the Russian README, section «Юридические блокеры». Summary: under paragraph 2 of Article 1299 of the Civil Code of the Russian Federation the project's interpretation is that the module does not fall under the ban. It disables no technical protection measure: signature checks, encryption and the console's certificate verification stay in force, and the module only routes the console's connections to an independent server. Paragraph 108 of the Plenum of the Supreme Court of the Russian Federation No. 10 of 23 April 2019 says the ban does not cover technologies originally developed and distributed for purposes unrelated to circumvention. This is an interpretation, not a court-tested conclusion, and no lawyer has reviewed it.
+
+Addition of 26 December 2026 (decision of the project owner, scheme B): the module adds the RunX root to the root certificate list the TLS service hands to a process. Certificate verification in processes stays enabled: the console verifies the RunX server certificate for Nintendo server names against the RunX root. The module changes neither the system certificate store nor the system software. The note on this decision (statutes, interpretations, questions for a lawyer) is kept by the project owner outside the repository.
 
 ## Origin and licence
 
