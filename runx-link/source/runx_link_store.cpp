@@ -117,7 +117,10 @@ namespace runx::link {
             return state;
         }
         state.found   = true;
-        state.enabled = last_started != std::string::npos && last_started > last_disabled;
+        /* Модуль включён, если запись о запуске есть и она позже записи о выключении. Записи о выключении
+           может не быть вовсе (обычный случай): npos нельзя сравнивать с позицией как с числом, иначе
+           любая обычная загрузка считалась выключенной. Проверено на компьютере 27 декабря 2026. */
+        state.enabled = last_started != std::string::npos && (last_disabled == std::string::npos || last_started > last_disabled);
         return state;
     }
 
