@@ -55,6 +55,11 @@ Result SslServiceForSystemImpl::GetCertificates(const ams::sf::InArray<ams::ssl:
        иначе процесс получает запись, которую не запрашивал (веб-апплет браузера от этого падал,
        27 декабря 2026). Первым обращением к настоящей службе остаётся запрос наличия устаревшего
        корня: до него исходный запрос клиента не передан, и в буфере процесса ещё нет списка. */
+    /* Настоящая служба пишет список прямо в буфер процесса. Библиотека вызывает обработчик первым и сама
+       запрос службе не передаёт, поэтому модуль сначала вызывает службу с теми же аргументами сам.
+       Без этого список менялся в ещё не заполненном буфере: веб-апплет браузера получал
+       недописанный буфер и падал при открытии (сборки 0.2.24-0.2.26, исправлено в 0.2.27). */
+    R_TRY(sslsGetCertificates_sfMitm(m_forward_service.get(), reinterpret_cast<const u32 *>(ids.GetPointer()), ids.GetSize(), certificates_count.GetPointer(), certificates.GetPointer(), certificates.GetSize()));
     bool store_has_replaced = false;
     R_TRY(ProbeReplacedCertificate(store_has_replaced));
     constexpr auto mode = ams::runx::root_certificates::Mode::Replace;
@@ -80,6 +85,9 @@ Result SslServiceForSystemImpl::GetCertificateBufSize(const ams::sf::InArray<ams
     }
     /* Размер растёт на столько, на сколько список вырастет от корня RunX: буфер процесс выделяет по этому размеру. */
     /* Размер считается для замены на месте устаревшего корня: дописывание новой записи не применяется. */
+    /* Размер считает настоящая служба: модуль вызывает её с теми же аргументами и только потом
+       добавляет запас на корень RunX. */
+    R_TRY(sslsGetCertificateBufSize_sfMitm(m_forward_service.get(), reinterpret_cast<const u32 *>(ids.GetPointer()), ids.GetSize(), buffer_size.GetPointer()));
     bool store_has_replaced = false;
     R_TRY(ProbeReplacedCertificate(store_has_replaced));
     constexpr auto mode = ams::runx::root_certificates::Mode::Replace;
