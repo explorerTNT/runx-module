@@ -57,20 +57,25 @@ Result SslServiceImpl::GetCertificates(const ams::sf::InArray<ams::ssl::sf::CaCe
        сертификатов), затем модуль добавляет в него корень RunX (схема B): процесс с собственной
        реализацией TLS, например Splatoon 3, проверяет сертификат сервера RunX для имени Nintendo
        по этому списку. Замена имени сервера таким процессам не видна. */
-    const u32 *requested = reinterpret_cast<const u32 *>(ids.GetPointer());
+    /* Корень встаёт только на место устаревшего корня. Дописывать его новой записью нельзя:
+           процесс получил бы запись, которую не запрашивал. Веб-апплет браузера запрашивает корни по
+           своему списку идентификаторов без устаревшего корня, получал вместо пустого ответа одну
+           запись и падал при открытии (27 декабря 2026, меню Nintendo Switch Online и привязка
+           аккаунта). Нет устаревшего корня в ответе: ответ службы остаётся без изменений.
+           Первым обращением к настоящей службе остаётся запрос наличия устаревшего корня: до него
+           исходный запрос клиента не передан, и в буфере процесса ещё нет списка. */
     bool store_has_replaced = false;
     R_TRY(ProbeReplacedCertificate(store_has_replaced));
-    const auto mode = ams::runx::root_certificates::ModeFor(ams::runx::root_certificates::RequestsReplaced(requested, ids.GetSize()), store_has_replaced);
+    constexpr auto mode = ams::runx::root_certificates::Mode::Replace;
     const auto result = ams::runx::root_certificates::Augment(certificates.GetPointer(), certificates.GetSize(), *certificates_count.GetPointer(), mode);
     if (result == ams::runx::root_certificates::AugmentResult::Unchanged) {
-        ams::runx::LogLine("Процесс %016lx: корень RunX в список корневых сертификатов не добавлен: не хватило места или данные не разобраны (%u описателей, буфер %u)",
+        ams::runx::LogLine("Процесс %016lx: корень RunX в список корневых сертификатов не добавлен: устаревшего корня в ответе нет, не хватило места или данные не разобраны (%u описателей, буфер %u)",
                            static_cast<unsigned long>(m_client_info.program_id.value),
                            static_cast<unsigned>(*certificates_count.GetPointer()),
                            static_cast<unsigned>(certificates.GetSize()));
     } else {
-        ams::runx::LogLine("Процесс %016lx: в список корневых сертификатов службы ssl добавлен корень RunX (%s), записей %u",
+        ams::runx::LogLine("Процесс %016lx: в список корневых сертификатов службы ssl добавлен корень RunX (на месте устаревшего), записей %u",
                            static_cast<unsigned long>(m_client_info.program_id.value),
-                           result == ams::runx::root_certificates::AugmentResult::Replaced ? "на месте устаревшего" : "новой записью",
                            static_cast<unsigned>(*certificates_count.GetPointer()));
     }
     R_SUCCEED();
@@ -83,10 +88,10 @@ Result SslServiceImpl::GetCertificateBufSize(const ams::sf::InArray<ams::ssl::sf
         R_RETURN(sm::mitm::ResultShouldForwardToSession());
     }
     /* Размер растёт на столько, на сколько список вырастет от корня RunX: буфер процесс выделяет по этому размеру. */
-    const u32 *requested = reinterpret_cast<const u32 *>(ids.GetPointer());
+    /* Размер считается для замены на месте устаревшего корня: дописывание новой записи не применяется. */
     bool store_has_replaced = false;
     R_TRY(ProbeReplacedCertificate(store_has_replaced));
-    const auto mode = ams::runx::root_certificates::ModeFor(ams::runx::root_certificates::RequestsReplaced(requested, ids.GetSize()), store_has_replaced);
+    constexpr auto mode = ams::runx::root_certificates::Mode::Replace;
     if (!ams::runx::root_certificates::AdjustBufferSize(*buffer_size.GetPointer(), mode)) {
         ams::runx::LogLine("Процесс %016lx: размер списка корневых сертификатов с корнем RunX не помещается в 32 бита: оставлен прежним",
                            static_cast<unsigned long>(m_client_info.program_id.value));
