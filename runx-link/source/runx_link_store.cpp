@@ -21,8 +21,11 @@ namespace runx::link {
         constexpr const char *DisabledMarker2       = "модуль выключен";
         constexpr const char *RefreshMarker         = "Код привязки обновлён без перезагрузки";
 
-        /* Читает файл целиком, не больше limit байт. */
-        std::string ReadFile(const char *path, size_t limit) {
+        constexpr int ReadAttempts    = 6;   /* попыток прочитать файл, пока он занят */
+        constexpr int ReadRetryDelayMs = 40;  /* пауза между попытками */
+
+        /* Одна попытка чтения: как раньше, без повтора. */
+        std::string ReadFileOnce(const char *path, size_t limit) {
             std::string out;
             FILE *file = std::fopen(path, "rb");
             if (file == nullptr) {
@@ -39,6 +42,21 @@ namespace runx::link {
             std::fclose(file);
             if (out.size() > limit) {
                 out.resize(limit);
+            }
+            return out;
+        }
+
+        /* Читает файл целиком, не больше limit байт. Модуль открывает свой журнал на время записи, и
+           файловая система консоли не даёт открыть занятый файл на чтение. Одна неудачная попытка
+           превращалась на экране в «модуль не найден», поэтому чтение повторяется. По-настоящему
+           пустой файл обходится шестью короткими паузами. */
+        std::string ReadFile(const char *path, size_t limit) {
+            std::string out;
+            for (int attempt = 0; attempt < ReadAttempts && out.empty(); ++attempt) {
+                if (attempt > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(ReadRetryDelayMs));
+                }
+                out = ReadFileOnce(path, limit);
             }
             return out;
         }

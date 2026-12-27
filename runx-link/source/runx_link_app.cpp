@@ -263,14 +263,21 @@ namespace runx::link {
                 } else {
                     result.ok    = true;
                     result.reply = outcome.reply;
-                    /* Модуль включён и умеет перечитывать: ждём записи об этом в его журнале. */
-                    result.picked_up = app.m_module.enabled && app.m_module.Refreshes() && WaitForCodePickup(4000);
+                    /* Главный признак того, что модуль включён, не журнал, а то, что он принял код:
+                       журнал мог не прочитаться, пока модуль его дописывал. Ждём записи об обновлении
+                       кода; известная старая сборка код при работе не перечитывает, для неё ждать нечего. */
+                    const bool knownOld = app.m_module.found && !app.m_module.Refreshes();
+                    result.picked_up = !knownOld && WaitForCodePickup(4000);
                 }
             }
         }
 
         {
             std::scoped_lock lock(app.m_request_mutex);
+            if (result.picked_up) {
+                app.m_module.found   = true;
+                app.m_module.enabled = true;
+            }
             app.m_request_result = std::move(result);
         }
         app.m_request_state.store(2);
@@ -384,7 +391,7 @@ namespace runx::link {
         if (!m_module.found) {
             accent = theme::Warning;
             title  = "Модуль RunX не найден";
-            body   = "Без модуля консоль не привяжет аккаунт. Установите модуль, включите его арендой и перезагрузите консоль. Код на карте действует 24 часа.";
+            body   = "Без модуля консоль не привяжет аккаунт. Установите модуль, включите его арендой и перезагрузите консоль. Код на карте действует 24 часа. Если модуль установлен и включён, откройте RunX Link ещё раз: его журнал мог быть занят в момент чтения.";
         } else if (!m_module.enabled) {
             accent = theme::Warning;
             title  = "Модуль выключен в этой загрузке";
